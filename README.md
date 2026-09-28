@@ -56,17 +56,24 @@
 碳水抓 60，脂肪不要動
 ```
 
-流程是：
+明確且能定位紀錄的修正會直接處理，完成後可以復原；刪除、合併等操作整批預覽確認，不逐筆反覆追問。也能說「把昨天晚餐移到今天」或直接詢問飲食問題；有歧義時才釐清。
 
-```text
-本地規則能解析 → 直接修正
-本地規則解析失敗，但像修正指令 → Gemini 轉成結構化修正
-數值異常 → 先要求確認
-```
+### 常用餐點
+
+從餐點卡片按「設為常用」，保存店家、名稱、標準份量與營養資訊。之後從「常用餐點」選取，調整份量再記錄，不必重拍照片。每筆飲食保留當時的營養快照，修改常用設定不會回頭改掉歷史紀錄。
+
+### 合菜、分張上傳與營養補估
+
+- 同飲食日距餐次第一筆預設 90 分鐘內的食品自動歸同餐，餐數與食物筆數分開顯示。可用「改成另一餐」修正分組。
+- 一桌合菜估算一人會取用的份量，不直接記整桌，也不固定除以四；已明確說明一人吃完整份時不縮小。
+- 只有熱量、蛋白質等部分數字時，可補估其餘營養素，保留已知值並註明補估。
+- 營養總計、網站或其他 AI 的營養文字截圖也可讀取；明確為全天總計或僅供討論的內容不重複入帳。
+- 同一食品補標示，請從原卡片「更多操作」選「補標示」，避免另算一份。
+- 標示依可讀的每包、每份或每 100g 基準記錄，目前不主動詢問吃了幾份；實際份量不同可自行修正。
 
 ### 今日狀態
 
-輸入 `今日` 或點 Rich Menu 的 `今日`：
+輸入 `今日` 或點 Rich Menu 的「今日紀錄」：
 
 - 顯示今日熱量 / 目標熱量
 - 顯示剩餘或超出熱量
@@ -75,7 +82,7 @@
 
 ### 本週總結
 
-手動輸入 `本週總結` 或點 Rich Menu 的 `本週總結` 時，會回覆一張即時 Flex 卡片：
+手動輸入 `本週總結` 或點 Rich Menu 的「本週回顧」時，會回覆一張即時 Flex 卡片：
 
 - 本週日期區間
 - 紀錄餐數 / 紀錄天數
@@ -86,13 +93,25 @@
 
 這個功能是即時查詢，不會建立 Markdown，不會寫入 Drive，也不會寫入 MemoryIndex。
 
-### 長期記憶
+### 凌晨四點結算與自動報告
 
-每日 / 每週自動記憶是獨立流程：
+飲食日為當天 04:00 至隔日 04:00。例如週二凌晨 01:00 的新紀錄歸入週一。日報在隔日 04:00 後結算，週報在週一 04:00 後回顧前一週；皆保存 Markdown 到 Drive 並推送 LINE。
 
-- `scheduledDailyMemoryJob()`：每天產生每日 Markdown 記憶。
-- `scheduledWeeklyMemoryJob()`：每週產生週記憶 Markdown，並可推送摘要到 LINE。
-- 手動 `本週總結` 不會影響自動週記憶。
+- 日報先給當日重點與下一餐可做的一項調整。
+- 週報先給結論、進食模式與可能原因，再提出最多兩項下週行動，數字放在摘要與完整報告中。
+- 週報直接讀餐點、時間、使用者補充情境及身體數據，不只整理日報文字。未確認的地點、活動保持推測，不把食物名稱當成精確微量營養數字。
+- 必要時每輪問 1–3 個關鍵問題、最多兩輪；回答後更新判斷，不要求所有問題都回答。
+- 修改歷史紀錄後重算相關日期，並排程更新已存在的日報與週報。
+
+排程每 5 分鐘檢查，不保證整點送達；無紀錄的期間不推送，沒記錄也不等於零攝取。上傳時間不直接等同實際進食時間。手動「本週總結」仍是獨立的即時查詢。
+
+### 模型與用量
+
+圖片通常一次 AI 請求完成分類、讀取與估算，缺漏時最多補讀一次。今日統計、確認及復原等固定操作不需 AI；報告資料未改變時可讀快取。
+
+`GEMINI_MODEL` 設定共用模型，也可分別指定 `GEMINI_CHAT_MODEL`、`GEMINI_VISION_MODEL`、`GEMINI_COACH_MODEL`、`GEMINI_REPORT_MODEL`。換模型時須同步設定 `GEMINI_MODEL_PRICES_JSON`。
+
+`ApiUsage` 記錄輸入、輸出、思考 token、重試與估算成本。程式預設值見 [Config.gs](apps-script/Config.gs)，不代表已部署專案的實際設定；月預算是應用層估算門檻，不是供應商帳單硬上限。
 
 ### AI 教練
 
@@ -124,6 +143,10 @@
 這個 Bot 的策略是先保守估算，允許使用者用自然語言修正，再把修正累積成後續 FoodRules 與個人化建議。
 
 ## Repo 結構
+
+新版主要模組：`WebhookService.gs` 負責排隊與去重，`ImageService.gs` 負責圖片與補估，`ConversationService.gs`／`RecordService.gs` 負責對話與資料修改，`FavoriteService.gs` 負責常用餐點，`ReportService.gs`／`ReviewService.gs` 負責報告與補充回答，`AiService.gs` 負責模型計量。
+
+下列為基礎目錄；`tests/` 包含模擬測試，`.github/workflows/` 執行 CI，`tools/` 保存選單與驗證工具。
 
 ```text
 line-calorie-bot/
@@ -167,6 +190,10 @@ line-calorie-bot/
 - `DailySummary`：每日彙總。
 - `PendingActions`：異常修正等待確認。
 - `UndoActions`：復原上一動作。
+- `FavoriteMeals`／`FavoriteTickets`：常用餐點與操作狀態。
+- `ConversationState`：最近對話與目前操作。
+- `WebhookInbox`／`ProcessedEvents`：收件、去重與處理狀態。
+- `ReviewQuestions`／`ReportRefresh`：日報補充問題與報告更新佇列。
 
 中文閱讀分頁：
 
@@ -183,26 +210,34 @@ line-calorie-bot/
 3. 建立 Google Drive 主資料夾。
 4. 取得 Gemini API key。
 5. 建立 Google Apps Script 專案。
-6. 將 `apps-script/` 內所有 `.gs` 檔案貼到 Apps Script。
+6. 將 `apps-script/` 內所有 `.gs` 與 `appsscript.json` 同步至 Apps Script，時區使用 `Asia/Taipei`。
 7. 設定 Script Properties，參考 [examples/script-properties.example.md](examples/script-properties.example.md)。
 8. 執行初始化函式：
 
 ```text
 setupSheets()
 setupChineseViews()
+setupWebhookInboxTrigger()
 setupDailyMemoryTrigger()
-setupWeeklyMemoryTrigger()
-setupLineRichMenu()
+setupFavoriteRichMenu()
 ```
 
 9. 部署 Apps Script Web App。
-10. 將 Web App `/exec` URL 填入 LINE Developers Webhook URL。
-11. 啟用 LINE webhook。
+10. 將 Web App 版本部署的 `/exec` URL 存入 Script Property `DIRECT_WEB_APP_URL`，執行 `activateDirectWebhook()` 設定附入口驗證碼的 LINE Webhook。
+11. 執行 `verifyDirectWebhookDeployment()`，並在 LINE Developers 確認 webhook 啟用與重送設定。
 12. 用 LINE 實測。
+
+`setupDailyMemoryTrigger()` 統一管理日報與週報；`setupWeeklyMemoryTrigger()` 保留相容用途，無須重複執行。更新既有專案請先閱讀 [升級與部署說明](docs/UPGRADE.md)，原部署教學部分內容屬較早版本。
+
+**入口驗證碼不是 LINE 官方簽章驗證。** Apps Script 無法讀取 `x-line-signature`，目前使用私密網址驗證碼；完整 webhook 網址應視為秘密，不可公開。此方案不需要 Cloudflare。
 
 ## Rich Menu
 
-本 repo 已附一張可用的 Rich Menu 圖：
+目前選單使用 `assets/main-menu.png`；執行 `setupFavoriteRichMenu()` 會安裝內建圖像及對應六格操作，不需另外上傳 Drive。
+
+![目前六格選單](assets/main-menu.png)
+
+以下舊版圖像及安裝方式仍保留供相容使用：
 
 ```text
 assets/rich-menu-v1-2500x1686-q90.jpg
@@ -240,6 +275,15 @@ setupLineRichMenu()
 - `RICH_MENU_IMAGE_FILE_ID`
 
 ## 部署後測試
+
+本機需要 Node.js 22，執行：
+
+```bash
+npm run check
+npm test
+```
+
+目前公開版有 109 項模擬測試，涵蓋去重、餐次、跨日修改、常用餐點、報告與營養補估；不代表真實照片辨識準確率。部署後另測合菜一人份、同餐分張上傳、部分營養標示、常用餐點與日報補充回答。
 
 建議依序測：
 
