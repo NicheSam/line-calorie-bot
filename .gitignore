@@ -23,4 +23,8 @@ desktop.ini
 # Logs
 *.log
 logs/
+node_modules/
+.clasp.json
+apps-script/SeptemberBackfill.gs
+tests/backfill.test.cjs
 

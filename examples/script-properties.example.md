@@ -2,6 +2,8 @@
 
 到 Apps Script 專案設定中新增 Script Properties。
 
+升級版的 [入口及模型設定](../docs/UPGRADE.md) 沿用 Apps Script＋LINE。無需 `GATEWAY_SECRET` 或 Cloudflare；Webhook URL 需包含專用入口驗證碼。
+
 請填入你自己的值，不要把真實值提交到 Git。
 
 ```text

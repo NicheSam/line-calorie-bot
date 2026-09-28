@@ -19,6 +19,7 @@ function callGeminiForMealEstimate(imageBlob, config, foodRules) {
     'total 裡的 calories_kcal、protein_g、carbs_g、fat_g 不可省略；若只能粗估，也請填合理估算值，不要填 0。'
   ].join('\n');
   var response = callGeminiGenerateContent({
+    taskType: 'estimate_meal',
     prompt: prompt,
     blob: imageBlob,
     responseMimeType: 'application/json'
@@ -47,6 +48,7 @@ function classifyFoodImage(imageBlob, config) {
     'JSON 格式：{"type":"nutrition_label|body_metric|meal_photo|unknown","confidence":"low|medium|high","reason":"string"}'
   ].join('\n');
   var response = callGeminiGenerateContent({
+    taskType: 'classify_image',
     prompt: prompt,
     blob: imageBlob,
     responseMimeType: 'application/json'
@@ -77,6 +79,7 @@ function callGeminiForNutritionLabel(imageBlob, config) {
     '{"product_name":"string","serving_basis":"per_package|per_serving|per_100g|unknown","serving_size":"string","servings_per_package":0,"total":{"calories_kcal":0,"protein_g":0,"carbs_g":0,"fat_g":0},"confidence":"low|medium|high","uncertainty_factors":["string"],"raw_notes":"string"}'
   ].join('\n');
   var response = callGeminiGenerateContent({
+    taskType: 'nutrition_label',
     prompt: prompt,
     blob: imageBlob,
     responseMimeType: 'application/json'
@@ -105,6 +108,7 @@ function callGeminiForBodyMetrics(imageBlob, config) {
     '{"source_name":"string","weight_kg":null,"body_fat_percent":null,"muscle_mass_kg":null,"bmi":null,"visceral_fat":null,"basal_metabolic_rate_kcal":null,"body_age":null,"water_percent":null,"bone_mass_kg":null,"inbody_score":null,"confidence":"low|medium|high","uncertainty_factors":["string"],"raw_notes":"string"}'
   ].join('\n');
   var response = callGeminiGenerateContent({
+    taskType: 'body_metric',
     prompt: prompt,
     blob: imageBlob,
     responseMimeType: 'application/json',
@@ -125,36 +129,26 @@ function callGeminiForBodyMetrics(imageBlob, config) {
 
 function callGeminiForDailyMemory(logs, bodyMetrics, bodyHistory, summary, config) {
   var prompt = [
-    '你是私人飲食追蹤系統的每日記憶整理器。',
-    '請根據下列飲食與身體數據產生繁體中文 Markdown。',
-    '請分清楚「事實紀錄」與「AI 觀察」，不要把推論寫成事實。',
-    '請觀察體重、體脂、骨骼肌與飲食紀錄之間可能的關聯；可參考最近身體數據歷程，但只做低強度推論，不要給醫療診斷。',
-    '請使用固定章節：# Daily Memory｜日期、## 1. 事實紀錄、## 2. 身體變化觀察、## 3. 飲食觀察、## 4. 使用者修正、## 5. 不確定性、## 6. 後續追蹤。',
+    reportInsightInstructions(false),
     '',
     JSON.stringify({
-      summary: summary,
+      summary: { date: summary.date, totalCalories: summary.totalCalories, totalProtein: summary.totalProtein,
+        calorieTarget: summary.targetCalories, proteinTarget: summary.proteinTarget, mealCount: summary.mealCount,
+        confirmed_context: summary.confirmed_context },
+      food_columns: reportFoodColumns(),
       logs: logs.map(function (row) {
-        return {
-          timestamp: row.timestamp,
-          meal_name: row.meal_name,
-          ai_calories: row.ai_calories,
-          corrected_calories: row.corrected_calories,
-          protein_g: row.protein_g,
-          carbs_g: row.carbs_g,
-          fat_g: row.fat_g,
-          uncertainty: row.uncertainty,
-          user_note: row.user_note
-        };
+        return compactReportFood(row);
       }),
       body_metrics_today: (bodyMetrics || []).map(function (row) {
         return formatBodyMetricForMemory(row);
       }),
-      body_metrics_recent_history: (bodyHistory || []).map(function (row) {
+      body_metrics_recent_history: (bodyHistory || []).slice(-7).map(function (row) {
         return formatBodyMetricForMemory(row);
       })
     })
   ].join('\n');
   var response = callGeminiGenerateContent({
+    taskType: 'daily_memory',
     prompt: prompt,
     responseMimeType: 'text/plain'
   }, config);
@@ -163,37 +157,14 @@ function callGeminiForDailyMemory(logs, bodyMetrics, bodyHistory, summary, confi
 
 function callGeminiForWeeklyMemory(data, config) {
   var prompt = [
-    '你是私人飲食與身體趨勢分析助手。',
-    '請根據本週飲食、身體數據、最近身體歷程與 trendSnapshot 產生繁體中文 Markdown 週總結。',
-    '請把「事實」和「推論」分開。不要做醫療診斷，不要誇大因果，只能說可能關聯。',
-    '趨勢判斷要深化：請特別看熱量平均、蛋白質達標、體重變化、體脂變化、骨骼肌變化、水分波動可能性、資料缺口。',
-    '請使用固定章節：# Weekly Memory｜日期區間、## 1. 本週事實摘要、## 2. 趨勢判斷、## 3. 飲食與身體變化可能關聯、## 4. 修正與不確定性、## 5. 下週追蹤重點、## 6. 可調整行動。',
-    '可調整行動要務實，最多 5 點。',
+    reportInsightInstructions(true),
     '',
-    JSON.stringify({
-      week_range: data.weekRange,
-      trend_snapshot: data.trendSnapshot,
-      logs: data.logs.map(function (row) {
-        return {
-          date: row.date,
-          timestamp: row.timestamp,
-          meal_name: row.meal_name,
-          ai_calories: row.ai_calories,
-          corrected_calories: row.corrected_calories,
-          protein_g: row.protein_g,
-          carbs_g: row.carbs_g,
-          fat_g: row.fat_g,
-          uncertainty: row.uncertainty,
-          user_note: row.user_note
-        };
-      }),
-      body_metrics_this_week: data.bodyMetrics.map(formatBodyMetricForMemory),
-      body_metrics_recent_history: data.bodyHistory.map(formatBodyMetricForMemory),
-      daily_summaries: data.dailySummaries
-    })
+    JSON.stringify(compactWeeklyPayload(data))
   ].join('\n');
   var response = callGeminiGenerateContent({
+    taskType: 'weekly_memory',
     prompt: prompt,
+    maxOutputTokens: 4096,
     responseMimeType: 'text/plain'
   }, config);
   return getGeminiText(response).trim();
@@ -203,6 +174,8 @@ function callGeminiForInstantWeeklySummary(data, config) {
   var prompt = [
     '你是私人減脂飲食追蹤 Bot 的即時週趨勢助手。',
     '請根據本週當下紀錄，產生適合 LINE 訊息的具體趨勢建議。',
+    '優先使用 behavior_evidence 的使用者確認情境與多週資料。uploaded_at 不等於進食時間；無 eaten_at 不判斷深夜吃或空腹間隔。不依食物猜測地點活動，不量化未知微量營養素。關聯不等於因果；已確認補充取代舊推論。',
+    '飲食日以凌晨04:00切分。這是尚未結束的本週；每個觀察須引用實際食物、日期或數字。沒有紀錄不代表沒吃，記錄熱量低不等於實際熱量赤字。資料不足時提出一個具體補記動作。',
     '這不是長期記憶，不要輸出 Markdown，不要提到檔案或雲端硬碟。',
     '請把建議控制成 3 條，每條 22 個中文字以內，每條都要有明確用途，不要空泛鼓勵。',
     '請用以下格式，不要加 Markdown 標題：',
@@ -232,6 +205,7 @@ function callGeminiForInstantWeeklySummary(data, config) {
     })
   ].join('\n');
   var response = callGeminiGenerateContent({
+    taskType: 'instant_weekly',
     prompt: prompt,
     responseMimeType: 'text/plain',
     maxAttempts: 3
@@ -275,6 +249,7 @@ function callGeminiForCorrectionLearning(data, config) {
     })
   ].join('\n');
   var response = callGeminiGenerateContent({
+    taskType: 'correction_learning',
     prompt: prompt,
     responseMimeType: 'text/plain'
   }, config);
@@ -293,6 +268,7 @@ function callGeminiForCoachAdvice(data, config) {
     '',
     JSON.stringify({
       date: data.date,
+      recent_history: data.history || {},
       target: {
         calories_kcal: data.summary.targetCalories,
         protein_g: data.summary.proteinTarget
@@ -325,6 +301,7 @@ function callGeminiForCoachAdvice(data, config) {
     })
   ].join('\n');
   var response = callGeminiGenerateContent({
+    taskType: 'coach',
     prompt: prompt,
     responseMimeType: 'text/plain',
     maxAttempts: 3
@@ -352,6 +329,7 @@ function callGeminiForMealCorrectionCommand(text, config) {
     '使用者訊息：' + String(text || '')
   ].join('\n');
   var response = callGeminiGenerateContent({
+    taskType: 'conversation',
     prompt: prompt,
     responseMimeType: 'application/json',
     maxAttempts: 2
@@ -429,67 +407,9 @@ function formatBodyMetricForMemory(row) {
 }
 
 function callGeminiGenerateContent(input, config) {
-  var modelName = String(config.geminiModel || 'gemini-3.1-flash-lite').replace(/^models\//, '');
-  var parts = [{ text: input.prompt }];
-
-  if (input.blob) {
-    parts.push({
-      inlineData: {
-        mimeType: input.blob.getContentType() || 'image/jpeg',
-        data: Utilities.base64Encode(input.blob.getBytes())
-      }
-    });
-  }
-
-  var payload = {
-    contents: [
-      {
-        role: 'user',
-        parts: parts
-      }
-    ],
-    generationConfig: {
-      temperature: 0.2,
-      responseMimeType: input.responseMimeType || 'application/json'
-    }
-  };
-  var url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
-    encodeURIComponent(modelName) +
-    ':generateContent?key=' +
-    encodeURIComponent(config.geminiApiKey);
-  var options = {
-    method: 'post',
-    contentType: 'application/json',
-    payload: JSON.stringify(payload),
-    muteHttpExceptions: true
-  };
-  var maxAttempts = Math.max(1, Number(input.maxAttempts || 3));
-  var response;
-  var status;
-  var text;
-
-  for (var attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    response = UrlFetchApp.fetch(url, options);
-    status = response.getResponseCode();
-    text = response.getContentText();
-
-    if (status >= 200 && status < 300) {
-      return JSON.parse(text);
-    }
-
-    if (!isRetryableGeminiStatus(status) || attempt >= maxAttempts) {
-      break;
-    }
-
-    Utilities.sleep(geminiRetryDelayMs(attempt));
-  }
-
-  if (status < 200 || status >= 300) {
-    throw new Error('Gemini request failed after ' + maxAttempts + ' attempt(s): ' + status + ' ' + text);
-  }
-
-  return JSON.parse(text);
+  return callMeteredGemini(input, config);
 }
+
 
 function isRetryableGeminiStatus(status) {
   return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
@@ -828,23 +748,21 @@ function getFoodRuleHaystack(estimate) {
 }
 
 function estimateRuleUnits(estimate, rule) {
-  if (rule.portion_unit === '顆') {
-    var count = extractCountFromEstimate(estimate);
-    if (count > 0) {
-      return count;
-    }
-  }
-
-  if (rule.portion_unit === '碗') {
-    return 1;
-  }
-
+  var matching = (estimate.items || []).filter(function (item) { return String(item.name || '').indexOf(rule.food_keyword) >= 0; });
+  if (!matching.length && (estimate.items || []).length > 1) return 0;
+  var text = matching.length ? matching.map(function (item) { return item.name + ' ' + item.portion_description; }).join(' ') : estimate.meal_name || '';
+  if (/無糖|不加糖/.test(text) && /全糖|有糖|正常糖/.test(rule.note || '')) return 0;
   if (rule.portion_unit === '100g') {
-    var weight = estimateTotalWeight(estimate);
-    return weight > 0 ? Math.max(0.5, weight / 100) : 1;
+    var weight = matching.reduce(function (sum, item) { return sum + toNumber(item.estimated_weight_g, 0); }, 0);
+    return weight > 0 ? weight / 100 : 0;
   }
-
-  return 1;
+  var aliases = { '顆': '顆|個|粒', '個': '個|顆', '片': '片', '根': '根', '條': '條', '貫': '貫', '塊': '塊', '碗': '碗', '杯': '杯', '份': '份', '包': '包', '盒': '盒', '捲': '捲' };
+  var units = aliases[rule.portion_unit];
+  if (!units) return 0;
+  var matches = text.match(new RegExp('(\\d+(?:\\.\\d+)?)\\s*(?:' + units + ')', 'g'));
+  if (matches && matches.length === 1) return Number(matches[0].match(/\d+(?:\.\d+)?/)[0]);
+  if (matches && matches.length > 1) return 0;
+  return /^(份|碗|杯|包|盒)$/.test(rule.portion_unit) ? 1 : 0;
 }
 
 function buildFoodRuleBenchmark(rule, units) {

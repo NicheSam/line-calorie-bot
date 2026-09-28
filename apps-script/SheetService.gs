@@ -21,7 +21,8 @@ var SHEET_SCHEMAS = {
     'status',
     'rule_matches',
     'risk_tags',
-    'adjustment_reasons'
+    'adjustment_reasons',
+    'meal_group_id', 'meal_label', 'version', 'source_type', 'evidence_json', 'eaten_at', 'context_json', 'favorite_id', 'favorite_version', 'favorite_snapshot'
   ],
   UserProfile: [
     'user_id',
@@ -73,7 +74,7 @@ var SHEET_SCHEMAS = {
     'user_note',
     'model_used',
     'raw_json',
-    'status'
+    'status', 'version'
   ],
   SystemEvents: [
     'timestamp',
@@ -94,7 +95,7 @@ var SHEET_SCHEMAS = {
     'estimated_cost_usd',
     'line_message_id',
     'success',
-    'error'
+    'error', 'attempt_id', 'duration_ms', 'thinking_tokens', 'reserved_cost_usd', 'usage_origin', 'http_status'
   ],
   MemoryIndex: [
     'id',
@@ -109,7 +110,7 @@ var SHEET_SCHEMAS = {
     'tags',
     'created_at',
     'updated_at',
-    'source_logs_range'
+    'source_logs_range', 'user_id', 'fingerprint'
   ],
   DailySummary: [
     'date',
@@ -122,7 +123,7 @@ var SHEET_SCHEMAS = {
     'target_calories',
     'protein_target',
     'calorie_gap',
-    'protein_gap'
+    'protein_gap', 'food_count'
   ],
   PendingActions: [
     'id',
@@ -139,8 +140,16 @@ var SHEET_SCHEMAS = {
     'user_id',
     'action_type',
     'payload_json',
-    'status'
+    'status', 'event_id'
   ],
+  ConversationState: ['user_id', 'expires_at', 'state_json'],
+  ImageReferences: ['id', 'user_id', 'payload_json', 'status', 'expires_at'],
+  FavoriteMeals: ['id', 'user_id', 'name', 'shop', 'portion', 'items_json', 'status', 'version', 'created_at', 'updated_at', 'usage_count', 'last_used_at'],
+  FavoriteTickets: ['id', 'user_id', 'kind', 'payload_json', 'status', 'expires_at'],
+  ReviewQuestions: ['id', 'user_id', 'date', 'question', 'food_ids_json', 'answer', 'answered_at', 'status', 'version', 'question_rounds'],
+  ReportRefresh: ['id', 'user_id', 'date', 'status', 'attempts', 'error', 'revision', 'previous_conclusion', 'baseline_set'],
+  ProcessedEvents: ['id', 'user_id', 'timestamp', 'status', 'result_json', 'delivery_status', 'retry_key', 'checkpoint_json'],
+  WebhookInbox: ['id', 'user_id', 'timestamp', 'event_json', 'status', 'attempts', 'error'],
   WebhookDebug: [
     'timestamp',
     'stage',
@@ -149,8 +158,10 @@ var SHEET_SCHEMAS = {
   ]
 };
 
+var SPREADSHEET_HANDLES = {};
 function getSpreadsheet(config) {
-  return SpreadsheetApp.openById(config.sheetId);
+  if (!SPREADSHEET_HANDLES[config.sheetId]) SPREADSHEET_HANDLES[config.sheetId] = SpreadsheetApp.openById(config.sheetId);
+  return SPREADSHEET_HANDLES[config.sheetId];
 }
 
 function getSheetByName(sheetName, config) {
@@ -168,8 +179,12 @@ function ensureSheets(config) {
   Object.keys(SHEET_SCHEMAS).forEach(function (sheetName) {
     var sheet = getSheetByName(sheetName, config);
     var expected = SHEET_SCHEMAS[sheetName];
+    if (sheet.getMaxColumns() < expected.length) sheet.insertColumnsAfter(sheet.getMaxColumns(), expected.length - sheet.getMaxColumns());
     var current = sheet.getRange(1, 1, 1, expected.length).getValues()[0];
 
+    current.forEach(function (header, index) {
+      if (header && header !== expected[index]) throw new Error('Schema mismatch: ' + sheetName + ', column ' + (index + 1));
+    });
     if (current.join('\u0000') !== expected.join('\u0000')) {
       sheet.getRange(1, 1, 1, expected.length).setValues([expected]);
     }
@@ -187,6 +202,8 @@ function appendRowObject(sheetName, record, config) {
 }
 
 function appendMealLog(record, config) {
+  assignMealGroup(record, config);
+  record.version = 1;
   appendRowObject('MealLogs', record, config);
 }
 
@@ -208,6 +225,8 @@ function appendSystemEvent(record, config) {
 }
 
 function appendApiUsage(record, config) {
+  // Actual provider attempts are logged centrally; ignore legacy feature counters.
+  if (!record.attempt_id) return;
   appendRowObject('ApiUsage', {
     timestamp: record.timestamp || nowIso(config),
     model: record.model || '',
@@ -217,12 +236,26 @@ function appendApiUsage(record, config) {
     estimated_cost_usd: record.estimated_cost_usd || 0,
     line_message_id: record.line_message_id || '',
     success: record.success ? 'TRUE' : 'FALSE',
-    error: record.error || ''
+    error: record.error || '',
+    attempt_id: record.attempt_id,
+    duration_ms: record.duration_ms || 0,
+    thinking_tokens: record.thinking_tokens || 0,
+    reserved_cost_usd: record.reserved_cost_usd || 0,
+    usage_origin: record.usage_origin || '', http_status: record.http_status || ''
   }, config);
 }
 
 function appendMemoryIndex(record, config) {
-  appendRowObject('MemoryIndex', record, config);
+  if (!record.user_id) throw new Error('Memory requires user_id');
+  var existing = readSheetRows('MemoryIndex', config).filter(function (row) {
+    return String(row.user_id) === String(record.user_id) && row.memory_type === record.memory_type &&
+      normalizeSheetDate(row.period_start, config) === record.period_start && normalizeSheetDate(row.period_end, config) === record.period_end;
+  })[0];
+  if (existing) {
+    record.id = existing.id;
+    record.created_at = existing.created_at;
+    writeRecord('MemoryIndex', Object.assign({}, existing, record), config);
+  } else appendRowObject('MemoryIndex', record, config);
 }
 
 function appendWebhookDebug(record, config) {
@@ -253,7 +286,7 @@ function appendUndoAction(record, config) {
     user_id: record.user_id || '',
     action_type: record.action_type || '',
     payload_json: record.payload_json || '',
-    status: record.status || 'active'
+    status: record.status || 'active', event_id: record.event_id || ''
   }, config);
 }
 
@@ -277,7 +310,7 @@ function readSheetRows(sheetName, config) {
 }
 
 function findLatestActiveMealLog(userId, config) {
-  var rows = readSheetRows('MealLogs', config);
+  var rows = readSheetRows('MealLogs', config).sort(compareRecordTime);
 
   for (var index = rows.length - 1; index >= 0; index -= 1) {
     if (String(rows[index].user_id) === String(userId) && isActiveStatus(rows[index].status)) {
@@ -301,71 +334,26 @@ function updateLastMealNutrition(userId, correction, note, config) {
     return null;
   }
 
-  var nutrition = deriveCorrectedNutrition(row, correction || {});
-  var sheet = getSheetByName('MealLogs', config);
-  sheet.getRange(row._rowNumber, 10).setValue(nutrition.calories);
-  sheet.getRange(row._rowNumber, 11).setValue(nutrition.protein);
-  sheet.getRange(row._rowNumber, 12).setValue(nutrition.carbs);
-  sheet.getRange(row._rowNumber, 13).setValue(nutrition.fat);
-  sheet.getRange(row._rowNumber, 16).setValue(note);
-  row.corrected_calories = nutrition.calories;
-  row.protein_g = nutrition.protein;
-  row.carbs_g = nutrition.carbs;
-  row.fat_g = nutrition.fat;
-  row.user_note = note;
-  row._beforeNutrition = nutrition.before;
-  row._afterNutrition = {
-    calories: nutrition.calories,
-    protein: nutrition.protein,
-    carbs: nutrition.carbs,
-    fat: nutrition.fat
-  };
-  row._correctionMeta = nutrition.meta;
-  return row;
+  return applyMealNutritionCorrectionById(row.id, userId, Number(row.version || 0), correction || {}, note, config);
 }
 
 function applyMealNutritionCorrectionByRow(rowNumber, correction, note, config) {
-  var row = readSheetRows('MealLogs', config).filter(function (record) {
-    return Number(record._rowNumber) === Number(rowNumber);
-  })[0];
-
-  if (!row || !isActiveStatus(row.status)) {
-    return null;
-  }
-
-  appendUndoAction({
-    id: createUuid(),
-    timestamp: nowIso(config),
-    user_id: row.user_id,
-    action_type: 'meal_correction',
-    payload_json: stringifyJson({
-      meal: backupSheetRecord(row, 'MealLogs')
-    }),
-    status: 'active'
-  }, config);
-
-  var nutrition = deriveCorrectedNutrition(row, correction || {});
-  var sheet = getSheetByName('MealLogs', config);
-  sheet.getRange(row._rowNumber, 10).setValue(nutrition.calories);
-  sheet.getRange(row._rowNumber, 11).setValue(nutrition.protein);
-  sheet.getRange(row._rowNumber, 12).setValue(nutrition.carbs);
-  sheet.getRange(row._rowNumber, 13).setValue(nutrition.fat);
-  sheet.getRange(row._rowNumber, 16).setValue(note);
-  row.corrected_calories = nutrition.calories;
-  row.protein_g = nutrition.protein;
-  row.carbs_g = nutrition.carbs;
-  row.fat_g = nutrition.fat;
-  row.user_note = note;
-  row._beforeNutrition = nutrition.before;
-  row._afterNutrition = {
-    calories: nutrition.calories,
-    protein: nutrition.protein,
-    carbs: nutrition.carbs,
-    fat: nutrition.fat
-  };
-  row._correctionMeta = nutrition.meta;
-  return row;
+  throw new Error('Row-number mutations are disabled; use a stable record ID.');
 }
+
+function applyMealNutritionCorrectionById(mealId, userId, version, correction, note, config) {
+  var target = ownedRecord('MealLogs', mealId, userId, config);
+  if (!target || Number(target.version || 0) !== Number(version)) return null;
+  var nutrition = deriveCorrectedNutrition(target, correction);
+  var change = recordChange('MealLogs', target, { corrected_calories: nutrition.calories, protein_g: nutrition.protein,
+    carbs_g: nutrition.carbs, fat_g: nutrition.fat, user_note: note });
+  commitRecordChanges(userId, [change], '修正食物', config);
+  change.after._beforeNutrition = nutrition.before;
+  change.after._afterNutrition = nutrition.after;
+  change.after._correctionMeta = nutrition.meta;
+  return change.after;
+}
+
 
 function deriveCorrectedNutrition(row, correction) {
   var before = {
@@ -589,40 +577,13 @@ function previewMealNutritionCorrection(userId, correction, config) {
 }
 
 function cancelLastMealLog(userId, note, config) {
-  var row = findLatestActiveMealLog(userId, config);
-
-  if (!row) {
-    return null;
-  }
-
-  var sheet = getSheetByName('MealLogs', config);
-  var driveDeleteError = '';
-  appendUndoAction({
-    id: createUuid(),
-    timestamp: nowIso(config),
-    user_id: userId,
-    action_type: 'delete_meal',
-    payload_json: stringifyJson({
-      meal: backupSheetRecord(row, 'MealLogs')
-    }),
-    status: 'active'
-  }, config);
-
-  if (row.drive_file_id) {
-    try {
-      trashDriveFileById(row.drive_file_id);
-    } catch (error) {
-      driveDeleteError = error.message || String(error);
-    }
-  }
-
-  sheet.deleteRow(row._rowNumber);
-  SpreadsheetApp.flush();
-  row.user_note = note;
-  row.status = 'deleted';
-  row._driveDeleteError = driveDeleteError;
-  return row;
+  var latest = findLatestActiveMealLog(userId, config);
+  if (!latest) return null;
+  var changes = [recordChange('MealLogs', latest, { status: 'deleted', user_note: note })];
+  commitRecordChanges(userId, changes, '刪除食物', config);
+  return changes[0].after;
 }
+
 
 function getUserIdsWithActiveLogsByDate(date, config) {
   var rows = readSheetRows('MealLogs', config);
@@ -797,6 +758,7 @@ function restoreMealLogRecord(meal, config) {
 
   var sheet = getSheetByName('MealLogs', config);
   var existing = findMealLogById(meal.id, config);
+  meal.version = Number(existing && existing.version || 0) + 1;
   var values = valuesForSheetRecord(meal, 'MealLogs');
 
   if (existing) {
@@ -814,7 +776,9 @@ function restoreMealLogRecord(meal, config) {
   }
 
   SpreadsheetApp.flush();
-  return findMealLogById(meal.id, config) || meal;
+  var result = findMealLogById(meal.id, config) || meal;
+  result._driveRestoreError = meal._driveRestoreError;
+  return result;
 }
 
 function restoreDeletedMealLog(meal, config) {
@@ -849,11 +813,8 @@ function clearPendingActions(userId, actionType, config) {
 }
 
 function isPendingActionExpired(row, config) {
-  if (!row.expires_at) {
-    return false;
-  }
-
-  return new Date(row.expires_at).getTime() < Date.now();
+  var expires = new Date(row.expires_at).getTime();
+  return !row.expires_at || !isFinite(expires) || expires < Date.now();
 }
 
 function getBodyMetricsByDate(userId, date, config) {
@@ -911,7 +872,7 @@ function sumApiUsageCost(rows) {
 }
 
 function findLatestBodyMetric(userId, config) {
-  var rows = readSheetRows('BodyMetrics', config);
+  var rows = readSheetRows('BodyMetrics', config).sort(compareRecordTime);
 
   for (var index = rows.length - 1; index >= 0; index -= 1) {
     if (String(rows[index].user_id) === String(userId) && isActiveStatus(rows[index].status)) {
@@ -928,7 +889,7 @@ function getRecentBodyMetrics(userId, limit, config) {
     return String(row.user_id) === String(userId) && isActiveStatus(row.status);
   });
 
-  return rows.slice(Math.max(0, rows.length - maxRows));
+  return rows.sort(compareRecordTime).slice(Math.max(0, rows.length - maxRows));
 }
 
 function isActiveStatus(status) {
@@ -970,7 +931,7 @@ function getUserProfile(userId, config) {
 
 function getEnabledFoodRules(config) {
   return readSheetRows('FoodRules', config).filter(function (row) {
-    return String(row.enabled || 'TRUE').toUpperCase() !== 'FALSE' && String(row.food_keyword || '').trim();
+    return String(row.enabled).trim().toUpperCase() !== 'FALSE' && String(row.food_keyword || '').trim();
   }).map(function (row) {
     return {
       food_keyword: String(row.food_keyword || '').trim(),
@@ -1010,8 +971,8 @@ function appendDefaultFoodRulesIfEmpty(config) {
 function calculateDailySummary(userId, date, config) {
   var logs = getActiveMealLogsByDate(userId, date, config);
   var profile = getUserProfile(userId, config);
-  var targetCalories = profile ? toNumber(profile.target_calories, config.defaultTargetCalories) : config.defaultTargetCalories;
-  var proteinTarget = profile ? toNumber(profile.protein_target_g, config.defaultProteinTargetG) : config.defaultProteinTargetG;
+  var targetCalories = positiveOrDefault(profile && profile.target_calories, config.defaultTargetCalories);
+  var proteinTarget = positiveOrDefault(profile && profile.protein_target_g, config.defaultProteinTargetG);
 
   var summary = logs.reduce(function (acc, row) {
     acc.totalCalories += getEffectiveMealCalories(row);
@@ -1033,6 +994,9 @@ function calculateDailySummary(userId, date, config) {
   });
 
   summary.calorieGap = summary.targetCalories - summary.totalCalories;
+  summary.foodCount = logs.length;
+  summary.mealCount = countMealGroups(logs);
+  summary.meals = groupMealRows(logs, config);
   summary.proteinGap = summary.proteinTarget - summary.totalProtein;
   return summary;
 }
@@ -1066,7 +1030,8 @@ function upsertDailySummary(summary, config) {
     summary.targetCalories,
     summary.proteinTarget,
     Math.round(summary.calorieGap),
-    Math.round(summary.proteinGap)
+    Math.round(summary.proteinGap),
+    summary.foodCount
   ];
 
   if (existing) {

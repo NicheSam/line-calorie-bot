@@ -1,0 +1,92 @@
+// A script-scoped lease covers web-app and trigger executions regardless of user context.
+function acquireInboxLease() {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return null;
+  try {
+    var props = PropertiesService.getScriptProperties(), previous = JSON.parse(props.getProperty('INBOX_LEASE') || '{}');
+    if (previous.until > Date.now()) return null;
+    var lease = { token: createUuid(), until: Date.now() + 8 * 60000 };
+    props.setProperty('INBOX_LEASE', stringifyJson(lease)); return lease.token;
+  } finally { lock.releaseLock(); }
+}
+
+function releaseInboxLease(token) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return;
+  try {
+    var props = PropertiesService.getScriptProperties(), current = JSON.parse(props.getProperty('INBOX_LEASE') || '{}');
+    if (current.token === token) props.setProperty('INBOX_LEASE', '{}');
+  } finally { lock.releaseLock(); }
+}
+
+function imageCheckpoint(config, update) {
+  if (!ACTIVE_EVENT) return {};
+  var row = readSheetRows('ProcessedEvents', config).filter(function (item) { return item.id === ACTIVE_EVENT.id; })[0];
+  if (!row) return {};
+  var data = JSON.parse(row.checkpoint_json || '{}');
+  if (update) {
+    data = Object.assign(data, update);
+    var encoded = stringifyJson(data);
+    if (encoded.length > 45000) throw new Error('圖片資訊太多，請拆成較小範圍。');
+    row.checkpoint_json = encoded; writeRecord('ProcessedEvents', row, config);
+  }
+  return data;
+}
+
+function recoverEventResult(event, stored, config) {
+  var journals = readSheetRows('UndoActions', config).filter(function (row) { return row.event_id === stored.id; });
+  for (var i = 0; i < journals.length; i++) {
+    if (journals[i].status === 'prepared') {
+      try {
+        rollbackPreparedChanges(stored.user_id, JSON.parse(journals[i].payload_json).changes, config);
+        journals[i].status = 'rolled_back'; writeRecord('UndoActions', journals[i], config);
+      } catch (error) { stored.status = 'needs_review'; return null; }
+    }
+  }
+  var committed = journals.filter(function (row) { return ['active', 'undone', 'undo_completed'].indexOf(row.status) >= 0; });
+  var foods = event.message ? readSheetRows('MealLogs', config).concat(readSheetRows('BodyMetrics', config)).filter(function (row) {
+    return String(row.user_id) === stored.user_id && String(row.line_message_id) === String(event.message.id) && isActiveStatus(row.status);
+  }) : [];
+  if (!committed.length && !foods.length) return null;
+  var changes = committed.reduce(function (all, row) { return all.concat(JSON.parse(row.payload_json).changes); }, []);
+  refreshRecordDates(changes.length ? changes.reduce(function (all, c) { return all.concat([c.before, c.after]); }, []) : foods, stored.user_id, config);
+  stored.status = 'done';
+  stored.result_json = stringifyJson([{ type: 'text', text: '這筆操作已保存，已恢復處理狀態，沒有重複新增。\n' +
+    (foods.length ? foods.map(function (row) { return (row.meal_name || '身體數據') + '（' + row.date + '）'; }).join('、') : '請查看今日或指定日期的紀錄。') }]);
+  writeRecord('ProcessedEvents', stored, config);
+  return { id: stored.id, recovered: true, delivered: deliverStoredEvent(stored, event, config) };
+}
+
+// Read-only audit; no food names, user IDs or tokens are printed.
+function auditInterruptedEvents() {
+  var config = getConfig();
+  console.log(stringifyJson(readSheetRows('ProcessedEvents', config).filter(function (r) { return ['processing', 'needs_review'].indexOf(r.status) >= 0; })
+    .map(function (r) { return { id: r.id, timestamp: r.timestamp, status: r.status }; })));
+}
+
+function recoverSavedImageEvents() {
+  var config = getConfig(), lease = acquireInboxLease();
+  if (!lease) throw new Error('目前仍有照片處理中，請稍後再核對。');
+  try {
+    var results = [];
+    readSheetRows('ProcessedEvents', config).filter(function (r) { return ['processing', 'needs_review'].indexOf(r.status) >= 0; }).forEach(function (stored) {
+      var inbox = readSheetRows('WebhookInbox', config).filter(function (r) { return r.id === stored.id; })[0];
+      if (!inbox || !inbox.event_json) { results.push({ id: stored.id, result: 'missing_event_requires_review' }); return; }
+      var event = JSON.parse(inbox.event_json);
+      // Repair state without unsolicited recovery messages; leave uncertain records intact.
+      var priorDelivery = stored.delivery_status; stored.delivery_status = 'sent';
+      var result = recoverEventResult(event, stored, config);
+      if (result) { inbox.status = 'done'; inbox.event_json = ''; writeRecord('WebhookInbox', inbox, config); }
+      results.push({ id: stored.id, result: result ? 'saved_record_reconciled' : 'requires_review', priorDelivery: priorDelivery || '' });
+    });
+    console.log(stringifyJson(results));
+  } finally { releaseInboxLease(lease); }
+}
+
+function releaseRejectedApiReservations() {
+  var config = getConfig(), count = 0;
+  readSheetRows('ApiUsage', config).filter(function (row) {
+    return /^Gemini HTTP (400|401|403|404|422)$/.test(row.error || '') && Number(row.reserved_cost_usd) > 0 && !Number(row.input_tokens) && !Number(row.output_tokens);
+  }).forEach(function (row) { row.reserved_cost_usd = 0; row.http_status = Number(row.error.slice(-3)); writeRecord('ApiUsage', row, config); count += 1; });
+  console.log('Released rejected-request reservations: ' + count + '. Unknown network outcomes remain reserved.');
+}

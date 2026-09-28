@@ -1,9 +1,16 @@
 function generateDailyMemory(userId, date, config) {
   var logs = getActiveMealLogsByDate(userId, date, config);
   var bodyMetrics = getBodyMetricsByDate(userId, date, config);
-  var bodyHistory = getRecentBodyMetrics(userId, 30, config);
+  var bodyHistory = getRecentBodyMetrics(userId, 30, config).filter(function (row) { return normalizeSheetDate(row.date, config) <= date; });
   var summary = calculateDailySummary(userId, date, config);
   upsertDailySummary(summary, config);
+
+  var facts = reportFacts(userId, date, date, config);
+  var review = prepareDailyReview(userId, date, logs, config);
+  summary.confirmed_context = reportReviewEvidence(userId, date, date, config);
+  var fingerprint = memoryFingerprint([logs, bodyMetrics, bodyHistory, summary, facts, review], config);
+  var cached = cachedMemory(userId, 'daily', date, date, fingerprint, config);
+  if (cached) return Object.assign(cached, { summary: summary, reportFacts: facts, review: review });
 
   var markdown;
 
@@ -35,19 +42,26 @@ function generateDailyMemory(userId, date, config) {
     markdown = callGeminiForDailyMemory(logs, bodyMetrics, bodyHistory, summary, config);
   }
 
+  markdown = (logs.length || bodyMetrics.length ? markdown :
+    '## 下一步\n先補記一餐或一次身體測量，再討論飲食調整。');
+  if (review && !review.answer) markdown += '\n\n## 可補充的關鍵情境\n' + review.question;
+  markdown += '\n\n' + buildReportFactsMarkdown(facts, false);
+
   var file = saveDailyMemoryMarkdown(markdown, userId, date, config);
   var now = nowIso(config);
 
   appendMemoryIndex({
     id: createUuid(),
     memory_type: 'daily',
+    user_id: userId,
+    fingerprint: fingerprint,
     date: date,
     period_start: date,
     period_end: date,
     drive_file_id: file.fileId,
     drive_url: file.driveUrl,
     title: 'Daily Memory｜' + date,
-    summary: logs.length + ' meals, ' + bodyMetrics.length + ' body metrics, ' + Math.round(summary.totalCalories) + ' kcal',
+    summary: extractMarkdownSummary(markdown, 800),
     tags: 'daily,calorie,body_metric',
     created_at: now,
     updated_at: now,
@@ -57,7 +71,8 @@ function generateDailyMemory(userId, date, config) {
   return {
     file: file,
     markdown: markdown,
-    summary: summary
+    summary: summary,
+    reportFacts: facts, review: review
   };
 }
 
@@ -65,9 +80,21 @@ function generateWeeklyMemory(userId, referenceDate, config) {
   var weekRange = getWeekRange(referenceDate || todayDate(config), config);
   var logs = getActiveMealLogsByDateRange(userId, weekRange.startDate, weekRange.endDate, config);
   var bodyMetrics = getBodyMetricsByDateRange(userId, weekRange.startDate, weekRange.endDate, config);
-  var bodyHistory = getRecentBodyMetrics(userId, 60, config);
-  var dailySummaries = getDailySummariesByDateRange(userId, weekRange.startDate, weekRange.endDate, config);
+  var bodyHistory = getRecentBodyMetrics(userId, 60, config).filter(function (row) { return normalizeSheetDate(row.date, config) <= weekRange.endDate; });
+  var facts = reportFacts(userId, weekRange.startDate, weekRange.endDate, config);
+  facts.previous = reportFacts(userId, addDaysToDateString(weekRange.startDate, -7, config), addDaysToDateString(weekRange.endDate, -7, config), config);
+  var dailySummaries = facts.daily.map(function (day) { return { date: day.date, total_calories: day.calories, total_protein: day.protein,
+    calorie_gap: facts.calorieTarget - day.calories, protein_gap: facts.proteinTarget - day.protein,
+    meal_count: countMealGroups(logs.filter(function (row) { return normalizeSheetDate(row.date, config) === day.date; })) }; });
   var trendSnapshot = buildTrendSnapshot(logs, bodyMetrics, bodyHistory, dailySummaries, weekRange, config);
+  trendSnapshot.report_facts = facts;
+  trendSnapshot.behavior_evidence = buildBehaviorEvidence(userId, weekRange, config);
+  trendSnapshot.previous_week_advice = readSheetRows('MemoryIndex', config).filter(function (row) {
+    return String(row.user_id) === String(userId) && row.memory_type === 'weekly' && normalizeSheetDate(row.period_start, config) === addDaysToDateString(weekRange.startDate, -7, config);
+  }).map(function (row) { return truncateText(row.summary || '', 800); });
+  var fingerprint = memoryFingerprint([logs, bodyMetrics, bodyHistory, trendSnapshot], config);
+  var cached = cachedMemory(userId, 'weekly', weekRange.startDate, weekRange.endDate, fingerprint, config);
+  if (cached) return Object.assign(cached, { trendSnapshot: trendSnapshot, weekRange: weekRange, reportFacts: facts });
   var markdown;
 
   if (logs.length === 0 && bodyMetrics.length === 0) {
@@ -97,19 +124,24 @@ function generateWeeklyMemory(userId, referenceDate, config) {
     }, config);
   }
 
+  markdown = (logs.length || bodyMetrics.length ? markdown :
+    '## 下週行動\n先選三天記錄主要餐點；目前資料不足，暫不建議調低熱量目標。');
+  markdown += '\n\n' + buildReportFactsMarkdown(facts, true);
   var file = saveWeeklyMemoryMarkdown(markdown, userId, weekRange.startDate, weekRange.endDate, config);
   var now = nowIso(config);
 
   appendMemoryIndex({
     id: createUuid(),
     memory_type: 'weekly',
+    user_id: userId,
+    fingerprint: fingerprint,
     date: referenceDate || todayDate(config),
     period_start: weekRange.startDate,
     period_end: weekRange.endDate,
     drive_file_id: file.fileId,
     drive_url: file.driveUrl,
     title: 'Weekly Memory｜' + weekRange.startDate + ' - ' + weekRange.endDate,
-    summary: logs.length + ' meals, ' + bodyMetrics.length + ' body metrics',
+    summary: extractMarkdownSummary(markdown, 800),
     tags: 'weekly,calorie,body_metric,trend',
     created_at: now,
     updated_at: now,
@@ -120,7 +152,8 @@ function generateWeeklyMemory(userId, referenceDate, config) {
     file: file,
     markdown: markdown,
     trendSnapshot: trendSnapshot,
-    weekRange: weekRange
+    weekRange: weekRange,
+    reportFacts: facts
   };
 }
 
@@ -128,7 +161,8 @@ function generateInstantWeeklySummary(userId, referenceDate, config) {
   var weekRange = getWeekRange(referenceDate || todayDate(config), config);
   var logs = getActiveMealLogsByDateRange(userId, weekRange.startDate, weekRange.endDate, config);
   var dailySummaries = getDailySummariesByDateRange(userId, weekRange.startDate, weekRange.endDate, config);
-  var trendSnapshot = buildTrendSnapshot(logs, [], [], dailySummaries, weekRange, config);
+  var trendSnapshot = buildTrendSnapshot(logs, getBodyMetricsByDateRange(userId, weekRange.startDate, weekRange.endDate, config), getRecentBodyMetrics(userId, 30, config), dailySummaries, weekRange, config);
+  trendSnapshot.behavior_evidence = buildBehaviorEvidence(userId, { startDate: weekRange.startDate, endDate: referenceDate || todayDate(config) }, config);
   var baseText = formatInstantWeeklySummaryBase(trendSnapshot, logs, weekRange);
   var adviceText = '';
   var usage = {
@@ -240,6 +274,9 @@ function generateCorrectionLearningMemory(userId, referenceDate, config) {
   var endDate = referenceDate || todayDate(config);
   var startDate = addDaysToDateString(endDate, -29, config);
   var correctedLogs = getCorrectedMealLogsByDateRange(userId, startDate, endDate, config);
+  var fingerprint = memoryFingerprint(correctedLogs, config);
+  var cached = cachedMemory(userId, 'correction_learning', startDate, endDate, fingerprint, config);
+  if (cached) return Object.assign(cached, { correctedLogs: correctedLogs });
   var markdown;
 
   if (correctedLogs.length === 0) {
@@ -268,13 +305,15 @@ function generateCorrectionLearningMemory(userId, referenceDate, config) {
   appendMemoryIndex({
     id: createUuid(),
     memory_type: 'correction_learning',
+    user_id: userId,
+    fingerprint: fingerprint,
     date: endDate,
     period_start: startDate,
     period_end: endDate,
     drive_file_id: file.fileId,
     drive_url: file.driveUrl,
     title: 'Correction Learning｜' + endDate,
-    summary: correctedLogs.length + ' corrected meals',
+    summary: extractMarkdownSummary(markdown, 800),
     tags: 'correction_learning,food_rules',
     created_at: now,
     updated_at: now,
@@ -311,7 +350,8 @@ function buildTrendSnapshot(logs, bodyMetrics, bodyHistory, dailySummaries, week
     week_start: weekRange.startDate,
     week_end: weekRange.endDate,
     logged_days: Object.keys(loggedDates).length,
-    meal_count: logs.length,
+    meal_count: countMealGroups(logs),
+    food_count: logs.length,
     total_calories: Math.round(weekCalories),
     avg_calories_per_logged_day: Object.keys(loggedDates).length ? Math.round(weekCalories / Object.keys(loggedDates).length) : 0,
     total_protein_g: Math.round(weekProtein),
@@ -346,24 +386,27 @@ function summarizeBodyTrend(rows, config) {
 
   var first = sorted[0];
   var last = sorted[sorted.length - 1];
+  function metricEnds(key) {
+    var available = sorted.filter(function (row) { return hasSheetValue(row[key]) && isFinite(Number(row[key])); });
+    return { first: available.length ? available[0][key] : '', last: available.length ? available[available.length - 1][key] : '',
+      change: available.length > 1 ? diffNumber(available[available.length - 1][key], available[0][key]) : '',
+      firstDate: available.length ? normalizeSheetDate(available[0].date, config) : '', lastDate: available.length ? normalizeSheetDate(available[available.length - 1].date, config) : '' };
+  }
+  var weight = metricEnds('weight_kg'), fat = metricEnds('body_fat_percent'), muscle = metricEnds('muscle_mass_kg');
 
   return {
     count: sorted.length,
     first_date: normalizeSheetDate(first.date, config),
     last_date: normalizeSheetDate(last.date, config),
-    first_weight_kg: first.weight_kg,
-    last_weight_kg: last.weight_kg,
-    weight_change_kg: diffNumber(last.weight_kg, first.weight_kg),
-    first_body_fat_percent: first.body_fat_percent,
-    last_body_fat_percent: last.body_fat_percent,
-    body_fat_change_percent: diffNumber(last.body_fat_percent, first.body_fat_percent),
-    first_muscle_mass_kg: first.muscle_mass_kg,
-    last_muscle_mass_kg: last.muscle_mass_kg,
-    muscle_change_kg: diffNumber(last.muscle_mass_kg, first.muscle_mass_kg)
+    first_weight_kg: weight.first, last_weight_kg: weight.last, weight_change_kg: weight.change,
+    first_body_fat_percent: fat.first, last_body_fat_percent: fat.last, body_fat_change_percent: fat.change,
+    first_muscle_mass_kg: muscle.first, last_muscle_mass_kg: muscle.last, muscle_change_kg: muscle.change,
+    metric_dates: { weight: [weight.firstDate, weight.lastDate], body_fat: [fat.firstDate, fat.lastDate], muscle: [muscle.firstDate, muscle.lastDate] }
   };
 }
 
 function diffNumber(current, previous) {
+  if (!hasSheetValue(current) || !hasSheetValue(previous)) return '';
   var currentNumber = Number(current);
   var previousNumber = Number(previous);
 
@@ -408,14 +451,21 @@ function formatDateString(date, config) {
 
 function scheduledDailyMemoryJob() {
   var config = getConfig();
+  return runLockedJob(function () { return runDueReports(config, Date.now()); });
+}
+
+function runDailyMemoryJob() {
+  var config = getConfig();
   ensureSheets(config);
 
-  var date = todayDate(config);
+  var date = addDaysToDateString(todayDate(config), -1, config);
   var userIds = getUserIdsWithActivityByDate(date, config);
+  var allOk = true;
 
   userIds.forEach(function (userId) {
     try {
       var memory = generateDailyMemory(userId, date, config);
+      deliverDailyMemoryOnce(userId, memory, config);
       appendSystemEvent({
         timestamp: nowIso(config),
         user_id: userId,
@@ -427,6 +477,7 @@ function scheduledDailyMemoryJob() {
         raw_event: memory.file.driveUrl
       }, config);
     } catch (error) {
+      allOk = false;
       appendSystemEvent({
         timestamp: nowIso(config),
         user_id: userId,
@@ -452,6 +503,7 @@ function scheduledDailyMemoryJob() {
       raw_event: date
     }, config);
   }
+  return allOk;
 }
 
 function setupDailyMemoryTrigger() {
@@ -459,29 +511,33 @@ function setupDailyMemoryTrigger() {
   var triggers = ScriptApp.getProjectTriggers();
 
   triggers.forEach(function (trigger) {
-    if (trigger.getHandlerFunction() === 'scheduledDailyMemoryJob') {
+    if (['scheduledDailyMemoryJob', 'scheduledWeeklyMemoryJob'].indexOf(trigger.getHandlerFunction()) >= 0) {
       ScriptApp.deleteTrigger(trigger);
     }
   });
 
   ScriptApp.newTrigger('scheduledDailyMemoryJob')
     .timeBased()
-    .inTimezone(config.timezone)
-    .atHour(23)
-    .nearMinute(30)
-    .everyDays(1)
+    .everyMinutes(5)
     .create();
 
-  return 'Daily memory trigger installed for 23:30 ' + config.timezone;
+  // Installing at midday must not unexpectedly send yesterday's reports.
+  PropertiesService.getScriptProperties().setProperty('REPORT_SCHEDULE_STATE', stringifyJson({ date: todayDate(config), done: true, attempts: 0 }));
+  return 'Daily and Monday weekly reports: first available poll after 04:00 ' + config.timezone;
 }
 
 function scheduledWeeklyMemoryJob() {
+  return scheduledDailyMemoryJob();
+}
+
+function runWeeklyMemoryJob() {
   var config = getConfig();
   ensureSheets(config);
 
-  var date = todayDate(config);
+  var date = addDaysToDateString(todayDate(config), -1, config);
   var weekRange = getWeekRange(date, config);
   var userIds = getUserIdsWithActivityByDateRange(weekRange.startDate, weekRange.endDate, config);
+  var allOk = true;
 
   userIds.forEach(function (userId) {
     try {
@@ -489,8 +545,9 @@ function scheduledWeeklyMemoryJob() {
       var pushError = '';
 
       try {
-        pushToLine(userId, formatWeeklyMemoryPushMessage(memory), config);
+        deliverWeeklyMemoryOnce(userId, memory, config);
       } catch (lineError) {
+        allOk = false;
         pushError = lineError.stack || lineError.message || String(lineError);
       }
 
@@ -505,6 +562,7 @@ function scheduledWeeklyMemoryJob() {
         raw_event: memory.file.driveUrl
       }, config);
     } catch (error) {
+      allOk = false;
       appendSystemEvent({
         timestamp: nowIso(config),
         user_id: userId,
@@ -517,34 +575,11 @@ function scheduledWeeklyMemoryJob() {
       }, config);
     }
   });
+  return allOk;
 }
 
 function formatWeeklyMemoryPushMessage(memory) {
-  var trend = memory.trendSnapshot || {};
-  var lines = [
-    '本週總結已產生',
-    (memory.weekRange ? memory.weekRange.startDate + ' - ' + memory.weekRange.endDate : ''),
-    '',
-    '飲食：' + (trend.meal_count || 0) + ' 餐 / ' + (trend.logged_days || 0) + ' 天',
-    '平均熱量：' + (trend.avg_calories_per_logged_day || 0) + ' kcal / 紀錄日',
-    '平均蛋白質：' + (trend.avg_protein_per_logged_day || 0) + ' g / 紀錄日'
-  ];
-
-  var summary = extractMarkdownSummary(memory.markdown, 900);
-
-  if (summary) {
-    lines.push('');
-    lines.push('摘要：');
-    lines.push(summary);
-  }
-
-  lines.push('');
-  lines.push('詳細 Markdown：');
-  lines.push(memory.file.driveUrl);
-
-  return lines.filter(function (line) {
-    return line !== '';
-  }).join('\n');
+  return reportPushMessage(memory, true);
 }
 
 function extractMarkdownSummary(markdown, maxLength) {
@@ -563,22 +598,38 @@ function extractMarkdownSummary(markdown, maxLength) {
 }
 
 function setupWeeklyMemoryTrigger() {
-  var config = getConfig();
-  var triggers = ScriptApp.getProjectTriggers();
+  return setupDailyMemoryTrigger();
+}
 
-  triggers.forEach(function (trigger) {
-    if (trigger.getHandlerFunction() === 'scheduledWeeklyMemoryJob') {
-      ScriptApp.deleteTrigger(trigger);
-    }
-  });
+function deliverWeeklyMemoryOnce(userId, memory, config) {
+  var id = 'weekly:' + userId + ':' + memory.weekRange.startDate;
+  var receipt = readSheetRows('ProcessedEvents', config).filter(function (row) { return row.id === id; })[0];
+  if (!receipt) {
+    appendRowObject('ProcessedEvents', { id: id, user_id: userId, timestamp: nowIso(config), status: 'done',
+      result_json: stringifyJson([buildReportFlexMessage(memory, true)]), retry_key: createUuid() }, config);
+    receipt = readSheetRows('ProcessedEvents', config).filter(function (row) { return row.id === id; })[0];
+  }
+  if (!deliverStoredEvent(receipt, {}, config)) throw new Error('Weekly push pending; retry the scheduled job.');
+}
 
-  ScriptApp.newTrigger('scheduledWeeklyMemoryJob')
-    .timeBased()
-    .inTimezone(config.timezone)
-    .onWeekDay(ScriptApp.WeekDay.SUNDAY)
-    .atHour(23)
-    .nearMinute(45)
-    .create();
+function runLockedJob(job) {
+  var lock = LockService.getUserLock();
+  if (!lock.tryLock(1000)) throw new Error('Bot busy; retry scheduled job later');
+  try { return job(); } finally { lock.releaseLock(); }
+}
 
-  return 'Weekly memory trigger installed for Sunday 23:45 ' + config.timezone;
+function memoryFingerprint(data, config) {
+  return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, stringifyJson({ data: data, model: config.reportModel, promptVersion: 'v5-action-first' })));
+}
+
+function cachedMemory(userId, type, start, end, fingerprint, config) {
+  var row = readSheetRows('MemoryIndex', config).filter(function (item) {
+    return String(item.user_id) === String(userId) && item.memory_type === type && item.fingerprint === fingerprint &&
+      normalizeSheetDate(item.period_start, config) === start && normalizeSheetDate(item.period_end, config) === end;
+  })[0];
+  if (!row) return null;
+  try {
+    var file = DriveApp.getFileById(row.drive_file_id);
+    return { cached: true, file: { fileId: row.drive_file_id, fileName: file.getName(), driveUrl: row.drive_url }, markdown: file.getBlob().getDataAsString('UTF-8') };
+  } catch (error) { return null; }
 }

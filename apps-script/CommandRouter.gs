@@ -1,10 +1,15 @@
 function processLineEvent(event, config) {
+  if (event && event.type === 'postback') { handleUpgradePostback(event, config); return; }
+  if (event && event.type === 'follow') {
+    replyToLine(event.replyToken, '歡迎！可分張傳食物照片，我會協助歸入同一餐。也可直接說「體重大概75」「今天晚餐怎麼吃」。輸入「今日」查看清單，「復原」撤銷上一動作。', config);
+    return;
+  }
   if (!event || event.type !== 'message' || !event.replyToken || !event.message) {
     return;
   }
 
   if (event.message.type === 'image') {
-    handleImageMessage(event, config);
+    handleUnifiedImage(event, config);
     return;
   }
 
@@ -349,6 +354,7 @@ function handleBodyMetricImage(event, config, context) {
 }
 
 function handleTextMessage(event, config) {
+  if (handleUpgradeText(event, config)) return;
   var userId = getEventUserId(event);
   var text = String(event.message.text || '').trim();
   var timestamp = eventTimestampIso(event.timestamp, config);
@@ -448,7 +454,7 @@ function handleTextMessage(event, config) {
   }
 
   if (isApiUsageCommand(text)) {
-    var apiUsage = getApiUsageSummary(date, config);
+    var apiUsage = getApiUsageSummary(calendarDate(config), config);
     replyToLine(event.replyToken, formatApiUsageReply(apiUsage), config);
     appendSystemEvent({
       timestamp: timestamp,
@@ -545,7 +551,8 @@ function handleTextMessage(event, config) {
         user_id: userId,
         action_type: 'meal_correction',
         payload_json: stringifyJson({
-          rowNumber: preview.row._rowNumber,
+          mealId: preview.row.id,
+          version: Number(preview.row.version || 0),
           correction: mealCorrection,
           originalText: text
         }),
@@ -555,14 +562,14 @@ function handleTextMessage(event, config) {
       return;
     }
 
-    var updated = applyMealNutritionCorrectionByRow(
-      preview.row._rowNumber,
+    var updated = applyMealNutritionCorrectionById(
+      preview.row.id, userId, Number(preview.row.version || 0),
       mealCorrection,
       'user_corrected:' + text + ' @ ' + timestamp,
       config
     );
 
-    var correctedSummary = calculateDailySummary(userId, date, config);
+    var correctedSummary = calculateDailySummary(userId, normalizeSheetDate(updated.date, config), config);
     upsertDailySummary(correctedSummary, config);
     replyToLine(event.replyToken, formatCorrectionReply(updated, mealCorrection, correctedSummary), config);
     appendSystemEvent({
@@ -586,7 +593,7 @@ function handleTextMessage(event, config) {
       return;
     }
 
-    var cancelSummary = calculateDailySummary(userId, date, config);
+    var cancelSummary = calculateDailySummary(userId, normalizeSheetDate(cancelled.date, config), config);
     upsertDailySummary(cancelSummary, config);
     replyToLine(event.replyToken, formatCancelReply(cancelled, cancelSummary), config);
     appendSystemEvent({
@@ -679,7 +686,7 @@ function handleRichMenuEntryCommand(event, config, userId, text, timestamp, date
   }
 
   if (isApiUsageCommand(text)) {
-    var apiUsage = getApiUsageSummary(date, config);
+    var apiUsage = getApiUsageSummary(calendarDate(config), config);
     replyToLine(event.replyToken, formatApiUsageReply(apiUsage), config);
     appendTextCommandEvent(timestamp, userId, event, 'rich_menu_api_usage', true, '', config);
     return true;
@@ -733,7 +740,8 @@ function handleAiCoachCommand(event, config, userId, timestamp, date, actionTake
         date: date,
         summary: summary,
         logs: logs,
-        profile: profile
+        profile: profile,
+        history: recentConversationData(userId, config)
       }, config);
       appendApiUsage({
         timestamp: timestamp,
@@ -765,6 +773,7 @@ function handleAiCoachCommand(event, config, userId, timestamp, date, actionTake
   }
 
   replyToLine(event.replyToken, replyText, config);
+  rememberTurn(userId, event.message ? event.message.text : 'AI教練', replyText, config);
   appendTextCommandEvent(timestamp, userId, event, actionTaken, true, usedFallback ? 'coach_fallback_used' : '', config);
 }
 
@@ -777,8 +786,8 @@ function handlePendingMealCorrectionConfirmation(event, config, userId, timestam
   }
 
   var payload = extractJsonObject(pending.payload_json);
-  var updated = applyMealNutritionCorrectionByRow(
-    payload.rowNumber,
+  var updated = applyMealNutritionCorrectionById(
+    payload.mealId, userId, payload.version,
     payload.correction,
     'user_confirmed_correction:' + (payload.originalText || '') + ' @ ' + timestamp,
     config
@@ -791,7 +800,7 @@ function handlePendingMealCorrectionConfirmation(event, config, userId, timestam
     return;
   }
 
-  var correctedSummary = calculateDailySummary(userId, date, config);
+  var correctedSummary = calculateDailySummary(userId, normalizeSheetDate(updated.date, config), config);
   upsertDailySummary(correctedSummary, config);
   replyToLine(event.replyToken, formatCorrectionReply(updated, payload.correction, correctedSummary), config);
 }
@@ -817,12 +826,12 @@ function buildBodyMetricRecord(input) {
     body_fat_percent: metrics.body_fat_percent || '',
     muscle_mass_kg: metrics.muscle_mass_kg || '',
     bmi: metrics.bmi || '',
-    visceral_fat: metrics.visceral_fat || '',
+    visceral_fat: hasSheetValue(metrics.visceral_fat) ? metrics.visceral_fat : '',
     basal_metabolic_rate_kcal: metrics.basal_metabolic_rate_kcal || '',
     body_age: metrics.body_age || '',
     water_percent: metrics.water_percent || '',
     bone_mass_kg: metrics.bone_mass_kg || '',
-    inbody_score: metrics.inbody_score || '',
+    inbody_score: hasSheetValue(metrics.inbody_score) ? metrics.inbody_score : '',
     confidence: metrics.confidence || 'medium',
     uncertainty: (metrics.uncertainty_factors || []).join('；'),
     user_note: metrics.raw_notes || '',
@@ -1123,6 +1132,7 @@ function isCorrectionLearningCommand(text) {
 
 function isDailyMemoryCommand(text) {
   return matchesCompactCommand(text, [
+    '產生今日報告',
     '今日總結',
     '今天總結',
     '每日總結',
@@ -1287,12 +1297,13 @@ function copyMealCorrectionFields(target, source, overwrite) {
 
 function parseMealCorrectionText(text) {
   var normalizedText = normalizeMealCorrectionCommandText(text);
+  if (/(體重|體脂|骨骼肌|BMI|weight|body fat)/i.test(normalizedText) || /[?？]|是不是|是否/.test(normalizedText)) return null;
   var correction = {};
   var lockMacros = parseLockedMacroFields(normalizedText);
   var calories = matchFirstNumber(normalizedText, [
     /(?:^|[\s,，、;；|｜/])(?:改成|改為|改到|修正成|更正成|修成|調成|改|修|調)\s*(?:熱量|總熱量|calories?)?\s*(?:約|大約|大概|差不多)?\s*(\d+(?:\.\d+)?)/i,
     /(?:熱量|總熱量|calories?)\s*(?:改成|改為|改到|修正成|更正成|修成|調成|改|修|調|約|大約|大概|差不多|=|:|：)?\s*(\d+(?:\.\d+)?)/i,
-    /(?:抓|算|估|記|當作|大概|差不多|應該|應該是|可能是)\s*(?:熱量|總熱量)?\s*(?:約|大約|大概|差不多)?\s*(\d+(?:\.\d+)?)/i,
+    /(?:這餐|這筆|上一餐)\s*(?:熱量)?\s*(?:抓|算|估|記|當作|大概|差不多|應該是|應該|可能是)\s*(?:約|大約|大概)?\s*(\d+(?:\.\d+)?)/i,
     /(\d+(?:\.\d+)?)\s*(?:kcal|卡|大卡)/i
   ]);
   var protein = matchFirstNumber(normalizedText, [
@@ -1493,9 +1504,9 @@ function parseBodyMetricsText(text) {
     visceral_fat: parseMetricValue(text, ['內臟脂肪', 'visceral fat']),
     basal_metabolic_rate_kcal: parseMetricValue(text, ['基礎代謝', '基代', 'BMR', 'bmr']),
     body_age: parseMetricValue(text, ['身體年齡', '體年齡', 'body age']),
-    water_percent: parseMetricValue(text, ['水分率', '體水分', 'water']),
+    water_percent: parseMetricValue(text, ['水分率', '體水分', '水分', 'water']),
     bone_mass_kg: parseMetricValue(text, ['骨量', 'bone mass']),
-    inbody_score: parseMetricValue(text, ['InBody分數', 'inbody分數', 'InBody', 'inbody']),
+    inbody_score: parseMetricValue(text, ['InBody分數', 'inbody分數', 'InBody', 'inbody', '評分']),
     confidence: 'high',
     uncertainty_factors: [],
     raw_notes: text
@@ -1511,7 +1522,7 @@ function parseBodyMetricsText(text) {
 function parseMetricValue(text, labels) {
   for (var index = 0; index < labels.length; index += 1) {
     var escaped = labels[index].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    var regex = new RegExp(escaped + '\\s*[:：=]?\\s*(\\d+(?:\\.\\d+)?)', 'i');
+    var regex = new RegExp(escaped + '\\s*[:：=]?\\s*(?:大概|大約|約)?\\s*(\\d+(?:\\.\\d+)?)', 'i');
     var match = regex.exec(text);
 
     if (match) {
@@ -1597,6 +1608,7 @@ function formatBodyMetricChanges(metrics, previous) {
 }
 
 function pushMetricChange(lines, label, current, previous, unit) {
+  if (!hasSheetValue(current) || !hasSheetValue(previous)) return;
   var currentNumber = Number(current);
   var previousNumber = Number(previous);
 
@@ -1627,7 +1639,7 @@ function formatDailySummaryReply(summary) {
     '蛋白質：' + Math.round(summary.totalProtein) + ' / ' + summary.proteinTarget + ' g',
     formatProteinGap(summary),
     '',
-    '已記錄：' + summary.mealCount + ' 餐'
+    '已記錄：' + summary.mealCount + ' 餐、' + (summary.foodCount || 0) + ' 筆食物'
   ].join('\n');
 }
 
@@ -1879,7 +1891,7 @@ function formatCorrectionReply(meal, correction, summary) {
 function formatCancelReply(meal, summary) {
   var lines = [
     '已刪除：' + (meal.meal_name || '未命名餐點'),
-    '已從 Google Sheet 移除，並嘗試刪除 Drive 圖片。',
+    '已取消計入統計，可用「復原」還原。',
     '',
     formatCompactDailyProgress(summary),
     formatCalorieGap(summary)

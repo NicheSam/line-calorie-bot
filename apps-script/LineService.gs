@@ -26,6 +26,10 @@ function replyFlexToLine(replyToken, flexMessage, fallbackText, config) {
 }
 
 function replyMessagesToLine(replyToken, messages, config) {
+  if (ACTIVE_EVENT) {
+    ACTIVE_EVENT.messages = ACTIVE_EVENT.messages.concat(messages).slice(0, 5);
+    return;
+  }
   var response = UrlFetchApp.fetch('https://api.line.me/v2/bot/message/reply', {
     method: 'post',
     contentType: 'application/json',

@@ -7,7 +7,11 @@ function nowIso(config) {
 }
 
 function todayDate(config) {
-  return Utilities.formatDate(new Date(), config.timezone, 'yyyy-MM-dd');
+  return eventDate(Date.now(), config);
+}
+
+function calendarDate(config, timestamp) {
+  return Utilities.formatDate(new Date(timestamp === undefined ? Date.now() : timestamp), config.timezone, 'yyyy-MM-dd');
 }
 
 function eventTimestampIso(timestamp, config) {
@@ -15,7 +19,8 @@ function eventTimestampIso(timestamp, config) {
 }
 
 function eventDate(timestamp, config) {
-  return Utilities.formatDate(new Date(timestamp || Date.now()), config.timezone, 'yyyy-MM-dd');
+  // A nutrition day is [04:00, next-day 04:00); keep timestamps unchanged.
+  return calendarDate(config, (timestamp === undefined ? Date.now() : Number(timestamp)) - 4 * 60 * 60 * 1000);
 }
 
 function formatTaipeiDateTime(date, config) {

@@ -66,7 +66,7 @@ function buildMealEstimateFlexMessage(estimate, summary) {
         spacing: 'sm',
         contents: [
           flexMessageButton('今日', '今日', '#DDEEDD'),
-          flexMessageButton('不記錄', '不記錄', '#F7E3E3')
+          flexMessageButton('查看食物清單', '今日', '#F7E3E3')
         ]
       }
     }
@@ -123,8 +123,8 @@ function buildInstantWeeklySummaryFlexMessage(weeklySummary) {
         spacing: 'md',
         contents: [
           flexMetricRow('紀錄', (trend.meal_count || 0) + ' 餐 / ' + (trend.logged_days || 0) + ' 天', true),
-          flexMetricRow('平均熱量', (trend.avg_calories_per_logged_day || 0) + ' kcal / 日', false),
-          flexMetricRow('平均蛋白質', (trend.avg_protein_per_logged_day || 0) + ' g / 日', false),
+          flexMetricRow('平均熱量', (trend.avg_calories_per_logged_day || 0) + ' kcal / 紀錄日', false),
+          flexMetricRow('平均蛋白質', (trend.avg_protein_per_logged_day || 0) + ' g / 紀錄日', false),
           flexMetricRow('資料品質', '修正 ' + (weeklySummary.correctedCount || 0) + '，低信心 ' + (weeklySummary.lowConfidenceCount || 0), false),
           flexSeparator(),
           flexText('下週重點', '#333333', 'md', 'bold'),
@@ -178,7 +178,7 @@ function buildDailySummaryFlexMessage(summary) {
           flexMetricRow('碳水', Math.round(summary.totalCarbs) + ' g', false),
           flexMetricRow('脂肪', Math.round(summary.totalFat) + ' g', false),
           flexSeparator(),
-          flexMetricRow('今日紀錄', summary.mealCount + ' 餐', false)
+          flexMetricRow('今日紀錄', summary.mealCount + ' 餐 / ' + (summary.foodCount || 0) + ' 筆食物', false)
         ]
       },
       footer: {
