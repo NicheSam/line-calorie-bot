@@ -99,14 +99,24 @@ test('recording respects explicit nutrition dates and expired tickets reject wit
   click(r, 'favrecord', old.id); assert.equal(r.rows('MealLogs').length, 2);
 });
 
-test('search pagination keeps its filter and portion edits require valid positive totals', () => {
+function postbacks(node, out = []) {
+  if (Array.isArray(node)) node.forEach(x => postbacks(x, out));
+  else if (node && typeof node === 'object') { if (node.type === 'postback') out.push(node.data); Object.values(node).forEach(x => postbacks(x, out)); }
+  return out;
+}
+
+test('search lists every match, continuation keeps its filter, and portion edits require valid positive totals', () => {
   const r = setup(), f = r.rows('FavoriteMeals')[0];
   for (let i = 0; i < 7; i++) r.seed('FavoriteMeals', { ...f, id: 'extra' + i, name: 'Soup ' + i });
-  const page = r.c.favoriteListMessage('u1', r.config, 0, 'Soup');
-  assert.equal(page.contents.contents.length, 5);
+  const list = r.c.favoriteListMessage('u1', r.config, 0, 'Soup'), text = JSON.stringify(list);
+  for (let i = 0; i < 7; i++) assert.ok(text.includes('Soup ' + i));
+  assert.ok(!text.includes('"Lunch"'));
+  assert.ok(list.at(-1).quickReply.items.some(x => x.action.data.includes('favlist')));
+  for (let i = 7; i < 400; i++) r.seed('FavoriteMeals', { ...f, id: 'extra' + i, name: 'Soup ' + i });
+  const long = r.c.favoriteListMessage('u1', r.config, 0, 'Soup');
   const next = r.rows('FavoriteTickets').find(x => x.kind === 'page');
   assert.equal(JSON.parse(next.payload_json).query, 'soup');
-  assert.ok(page.quickReply.items.some(x => x.action.data.includes(next.id)));
+  assert.ok(postbacks(long).some(x => x.includes(next.id)));
   assert.throws(() => r.c.favoriteSelection(f, -1, []));
   assert.throws(() => r.c.favoriteSelection(f, 1, ['missing']));
 });
@@ -114,6 +124,6 @@ test('search pagination keeps its filter and portion edits require valid positiv
 test('long Chinese search queries stay within LINE postback limits', () => {
   const r = setup(), f = r.rows('FavoriteMeals')[0], name = '\u725b'.repeat(60);
   for (let i = 0; i < 6; i++) r.seed('FavoriteMeals', { ...f, id: 'long' + i, name });
-  const page = r.c.favoriteListMessage('u1', r.config, 0, name);
-  assert.ok(page.quickReply.items.every(x => x.action.data.length <= 300));
+  const data = postbacks(r.c.favoriteListMessage('u1', r.config, 0, name));
+  assert.ok(data.length > 6); assert.ok(data.every(x => x.length <= 300));
 });

@@ -136,14 +136,17 @@ test('partial body readings compare available measurements only', () => {
 test('name-only corrections preserve nutrition and invalid goals are rejected', () => {
   const r = runtime(); r.seed('MealLogs', r.meal('A'));
   r.c.executeOperation({ intent: 'correct_food', target_id: 'A', name: 'Renamed' }, 'u1', r.config);
-  const row = r.rows('MealLogs')[0]; assert.equal(row.meal_name, 'Renamed'); assert.equal(row.corrected_calories, 500); assert.equal(row.protein_g, 30);
+  const row = r.rows('MealLogs')[0]; assert.equal(row.meal_name, 'Renamed'); assert.equal(row.ai_calories, 500); assert.equal(row.corrected_calories, ''); assert.equal(row.protein_g, 30);
   assert.throws(() => r.c.buildOperationChanges({ intent: 'set_goal', calories: 'invalid' }, 'u1', r.config));
 });
 
-test('successful correction cancels old pending actions', () => {
+test('direct calorie edits apply at once and cancel old pending actions', () => {
   const r = runtime(); r.seed('MealLogs', r.meal('A'));
-  r.dispatch(r.textEvent('\u65392000')); r.dispatch(r.textEvent('\u6539700')); r.dispatch(r.textEvent('\u78ba\u8a8d'));
+  r.seed('PendingActions', { id: 'old', user_id: 'u1', action_type: 'operation', payload_json: '{}', status: 'pending' });
+  r.dispatch(r.textEvent('\u65392000')); assert.equal(r.rows('MealLogs')[0].corrected_calories, 2000);
+  r.dispatch(r.textEvent('\u6539700'));
   assert.equal(r.rows('MealLogs')[0].corrected_calories, 700); assert.equal(r.rows('PendingActions')[0].status, 'cancelled');
+  assert.equal(r.rows('PendingActions').filter(x => x.status === 'pending').length, 0);
 });
 
 test('questions receive AI replies without mutations and preserve conversation', () => {

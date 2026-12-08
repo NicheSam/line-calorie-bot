@@ -35,7 +35,8 @@ function runtime() {
   const spreadsheet = { getSheetByName: name => db[name] ? sheet(name) : null, insertSheet: name => { db[name] = []; return sheet(name); } };
   const responses = [], lineResponses = [], driveFiles = new Map();
   const locks = { script: false, user: false };
-  const lock = kind => ({ tryLock: () => { if (locks[kind]) return false; locks[kind] = true; return true; }, releaseLock: () => locks[kind] = false });
+  const lock = kind => ({ tryLock: () => { if (locks[kind]) return false; locks[kind] = true; return true; },
+    waitLock: () => { if (locks[kind]) throw new Error('Lock timeout'); locks[kind] = true; }, releaseLock: () => locks[kind] = false });
   const c = vm.createContext({ console, Date, JSON, Math, Number, String, Object, Array, Boolean, isFinite,
     Utilities: { formatDate, getUuid: () => crypto.randomUUID(), sleep() {}, DigestAlgorithm: { SHA_256: 'sha256' },
       computeDigest: (algorithm, value) => [...crypto.createHash(algorithm).update(value).digest()],

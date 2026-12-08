@@ -8,6 +8,8 @@ function fixture(count = 1) {
   const q = r.c.prepareDailyReview('u1', '2026-09-18', r.rows('MealLogs'), r.config);
   return { ...r, q };
 }
+// Refresh jobs wait 10 minutes so several edits make one report; tests skip the wait.
+function makeDue(r) { r.rows('ReportRefresh').forEach(row => { row.due_at = '2000-01-01T00:00:00Z'; r.c.writeRecord('ReportRefresh', row, r.config); }); }
 function answer(q, extra = {}) {
   return { intent: 'review_answer', confidence: 'high', review_id: q.id, eaten_at: '2026-09-18T19:00:00+08:00', ...extra };
 }
@@ -94,6 +96,8 @@ test('report refresh retries failed delivery without losing the correction or du
   assert.equal(r.rows('ReportRefresh')[0].status, 'pending');
   r.ai('## 一句話結論\nCorrected conclusion'); r.lineResponses.push({ status: 500 });
   r.c.processReportRefresh(r.config);
+  assert.equal(Number(r.rows('ReportRefresh')[0].attempts), 0); // not due yet
+  makeDue(r); r.c.processReportRefresh(r.config);
   assert.equal(r.rows('ReportRefresh')[0].status, 'pending');
   r.c.processReportRefresh(r.config); r.c.processReportRefresh(r.config);
   assert.equal(r.rows('ReportRefresh')[0].status, 'done');
@@ -123,7 +127,7 @@ test('unchanged weekly conclusion refreshes the document without another LINE no
   const r = fixture();
   r.ai('## 一句話結論\nSame conclusion'); r.c.generateWeeklyMemory('u1', '2026-09-18', r.config);
   r.c.executeOperation(answer(r.q, { answer_text: '9月18日晚上七點吃的' }), 'u1', r.config);
-  r.ai('## 一句話結論\nSame conclusion'); r.c.processReportRefresh(r.config);
+  r.ai('## 一句話結論\nSame conclusion'); makeDue(r); r.c.processReportRefresh(r.config);
   assert.equal(r.rows('ReportRefresh')[0].status, 'done');
   assert.equal(r.requests.filter(x => x.url.endsWith('/push')).length, 0);
 });

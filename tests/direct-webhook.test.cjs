@@ -9,7 +9,7 @@ test('busy processor persists consecutive messages and drains them once later', 
   r.dispatch(events[0]);
   assert.equal(r.rows('WebhookInbox').length, 4); assert.equal(r.rows('BodyMetrics').length, 0);
   r.c.releaseInboxLease(processing); r.c.scheduledWebhookInboxJob();
-  assert.equal(r.rows('BodyMetrics').length, 3);
+  assert.equal(r.rows('BodyMetrics').length, 4); // one drain keeps taking queued rows, oldest first
   r.c.scheduledWebhookInboxJob(); r.c.scheduledWebhookInboxJob();
   assert.deepEqual(r.rows('BodyMetrics').map(x => x.weight_kg), [75, 74, 73, 72]);
   assert.ok(r.rows('WebhookInbox').every(x => x.status === 'done' && x.event_json === ''));
