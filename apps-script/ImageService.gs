@@ -126,7 +126,7 @@ function handleUnifiedImage(event, config) {
       quickPostback('修正身體數據', 'edit_body', row.id, row.version), quickPostback('刪除身體數據', 'delete_body', row.id, row.version)
     ] } }], config);
   } else {
-    state.focusFoodId = row.id; delete state.nextEvidence;
+    focusMealChanges(state, changes); delete state.nextEvidence;
     var summary = calculateDailySummary(userId, normalizeSheetDate(row.date, config), config);
     replyMessagesToLine(event.replyToken, [buildRecordedFoodMessage(row, summary, target ? '已更新原食品' : '已記錄')], config);
   }

@@ -102,6 +102,7 @@ function isPermittedWebhookEvent(event, config) {
 }
 
 function processDurableEvent(event, config) {
+  var requestStarted = Date.now(), handlerStarted = 0, handlerFinished = 0;
   var userId = getEventUserId(event);
   if (!userId || !event.source || event.source.type !== 'user' ||
       (config.allowedUserIds.length && config.allowedUserIds.indexOf(userId) < 0)) return { ignored: true };
@@ -129,22 +130,26 @@ function processDurableEvent(event, config) {
   stored = readSheetRows('ProcessedEvents', config).filter(function (row) { return String(row.id) === String(id); })[0];
   ACTIVE_EVENT = { id: id, userId: userId, messages: [] };
   try {
+    handlerStarted = Date.now();
     processLineEvent(event, config);
     stored.status = 'done';
   } catch (error) {
     stored.status = 'failed';
     var journals = readSheetRows('UndoActions', config).filter(function (row) { return row.event_id === id; });
-    var phase = journals.length ? '這筆可能已寫入；請先查看今日紀錄，避免重複新增。' : '這次尚未新增餐點；其他照片仍會繼續處理。';
+    var phase = journals.length ? '這筆可能已寫入；請先查看今日紀錄，避免重複新增。' : event.message && event.message.type === 'image' ? '這次尚未新增餐點；其他照片仍會繼續處理。' : '這次操作未完成。';
     ACTIVE_EVENT.messages = [{ type: 'text', text: truncateText(safePublicError(error), 250) + '\n' + phase }];
     appendSystemEvent({ user_id: userId, action_taken: 'event_failed', success: false, error: truncateText(error.message || String(error), 500), raw_event: String(id) }, config);
   }
+  handlerFinished = Date.now();
   stored.result_json = stringifyJson(ACTIVE_EVENT.messages.slice(0, 5));
   var latestCheckpoint = readSheetRows('ProcessedEvents', config).filter(function (row) { return row.id === id; })[0];
   stored.checkpoint_json = latestCheckpoint ? latestCheckpoint.checkpoint_json : '';
   writeRecord('ProcessedEvents', stored, config);
   SpreadsheetApp.flush();
   ACTIVE_EVENT = null;
-  return { id: id, status: stored.status, delivered: deliverStoredEvent(stored, event, config) };
+  var deliveryStarted = Date.now(), delivered = deliverStoredEvent(stored, event, config);
+  console.log(JSON.stringify({ metric: 'dialogue-latency', event_id: String(id), status: stored.status, delivered: delivered, before_handler_ms: handlerStarted - Number(event.timestamp), handler_ms: handlerFinished - handlerStarted, persist_ms: deliveryStarted - handlerFinished, delivery_ms: Date.now() - deliveryStarted, total_ms: Date.now() - requestStarted, event_age_ms: Date.now() - Number(event.timestamp) }));
+  return { id: id, status: stored.status, delivered: delivered };
 }
 
 function safePublicError(error) {

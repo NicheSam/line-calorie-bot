@@ -83,6 +83,37 @@ function recoverSavedImageEvents() {
   } finally { releaseInboxLease(lease); }
 }
 
+// One audited legacy race: two unchanged photo records have the same LINE message ID.
+function repairAuditedSeptemberDuplicate() {
+  var config = getConfig(), lease = acquireInboxLease();
+  if (!lease) throw new Error('照片仍在處理，請稍後再試。');
+  try {
+    var rows = readSheetRows('MealLogs', config);
+    var original = rows.filter(function (r) { return r.id === '1eb7c21b-b94b-46c7-898c-53b3ef2b6e69'; })[0];
+    var duplicate = rows.filter(function (r) { return r.id === 'd453ae77-f5c3-4e4d-9e1d-45e5dcd3f1a6'; })[0];
+    if (!original || !duplicate || original.user_id !== duplicate.user_id || String(original.line_message_id) !== '632765808170762462' ||
+        String(duplicate.line_message_id) !== String(original.line_message_id)) throw new Error('Duplicate audit no longer matches');
+    if (isActiveStatus(duplicate.status)) {
+      if (Number(original.version) !== 1 || Number(duplicate.version) !== 1 || original.meal_name !== duplicate.meal_name) throw new Error('Record changed since audit');
+      commitRecordChanges(original.user_id, [recordChange('MealLogs', duplicate, { status: 'deleted' })], '修復同一照片重複記錄', config);
+    }
+    var id = '01M31TMQ0HTWB4RJQBEMQR9E48';
+    var inbox = readSheetRows('WebhookInbox', config).filter(function (r) { return r.id === id; })[0];
+    var events = readSheetRows('ProcessedEvents', config).filter(function (r) { return r.id === id; });
+    if (inbox && inbox.status === 'done' && events.some(function (r) { return r.status === 'done' && r.user_id === original.user_id; })) {
+      events.filter(function (r) { return r.status === 'processing' && r.user_id === original.user_id; }).forEach(function (r) {
+        // Keep the duplicate event for audit, under a distinct archival key. No row is deleted.
+        var sheet = getSheetByName('ProcessedEvents', config);
+        if (sheet.getRange(r._rowNumber, 1).getValues()[0][0] !== id) throw new Error('Event row moved during repair');
+        r.id = id + ':superseded:' + r._rowNumber; r.status = 'superseded'; r.delivery_status = 'sent';
+        var values = valuesForSheetRecord(r, 'ProcessedEvents');
+        sheet.getRange(r._rowNumber, 1, 1, values.length).setValues([values]); SpreadsheetApp.flush();
+      });
+    }
+    console.log('PASS: audited duplicate soft-deleted; original retained; reports queued for refresh. No LINE message sent by this repair.');
+  } finally { releaseInboxLease(lease); }
+}
+
 function releaseRejectedApiReservations() {
   var config = getConfig(), count = 0;
   readSheetRows('ApiUsage', config).filter(function (row) {

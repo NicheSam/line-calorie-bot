@@ -20,9 +20,9 @@ function activeFavorites(userId, config) {
     .sort(function (a, b) { return String(b.last_used_at || b.updated_at).localeCompare(String(a.last_used_at || a.updated_at)); });
 }
 
-function newFavoriteTicket(userId, kind, payload, config) {
+function newFavoriteTicket(userId, kind, payload, config, tickets) {
   var ticket = { id: createUuid(), user_id: userId, kind: kind, payload_json: stringifyJson(payload), status: 'active', expires_at: new Date(Date.now() + 86400000).toISOString() };
-  appendRowObject('FavoriteTickets', ticket, config); return ownedRecord('FavoriteTickets', ticket.id, userId, config);
+  if (tickets) tickets.push(ticket); else appendRowObject('FavoriteTickets', ticket, config); return ticket;
 }
 
 function getFavoriteTicket(id, userId, config) {
@@ -59,9 +59,9 @@ function favoriteTotals(items, selection) {
   return Math.round(total.calories) + ' kcal｜P ' + Math.round(total.protein) + ' g｜C ' + Math.round(total.carbs) + ' g｜F ' + Math.round(total.fat) + ' g';
 }
 
-function favoriteRecordCard(favorite, userId, config) {
+function favoriteRecordCard(favorite, userId, config, tickets) {
   var items = JSON.parse(favorite.items_json), selection = favoriteSelection(favorite, 1, []);
-  var ticket = newFavoriteTicket(userId, 'record', { favorite_id: favorite.id, version: favorite.version, selection: selection }, config);
+  var ticket = newFavoriteTicket(userId, 'record', { favorite_id: favorite.id, version: favorite.version, selection: selection }, config, tickets);
   return favoriteCard(favorite.name, [favorite.shop || '未指定店家', '標準份量：' + favorite.portion, favoriteTotals(items, selection),
     '內容：' + items.map(function (item) { return item.name; }).join('、'),
     '沿用已保存數字；估算不會因重複使用而變精準。', '更新：' + String(favorite.updated_at).slice(0, 10)], [
@@ -73,18 +73,18 @@ function favoriteListMessage(userId, config, page, search) {
   var rows = activeFavorites(userId, config), query = String(search || '').trim().slice(0, 60).toLowerCase();
   if (query) rows = rows.filter(function (row) { return (row.name + ' ' + row.shop).toLowerCase().indexOf(query) >= 0; });
   page = Math.max(0, Number(page) || 0);
-  var entries = rows.slice(page * 5, page * 5 + 5);
+  var entries = rows.slice(page * 5, page * 5 + 5), tickets = [];
   var message = entries.length ? { type: 'flex', altText: '常用餐點：' + entries.map(function (row) { return row.name; }).join('、'),
-    contents: { type: 'carousel', contents: entries.map(function (row) { return favoriteRecordCard(row, userId, config).contents; }) } } :
+    contents: { type: 'carousel', contents: entries.map(function (row) { return favoriteRecordCard(row, userId, config, tickets).contents; }) } } :
     { type: 'text', text: query ? '找不到符合的常用餐點。可換個名稱或店家搜尋。' : '還沒有常用餐點。從餐點卡片按「設為常用」，或說「把上一筆設為常用」。' };
   var items = [quickPostback('搜尋餐點', 'favsearch', '')];
   if ((page + 1) * 5 < rows.length) {
-    var nextPage = newFavoriteTicket(userId, 'page', { page: page + 1, query: query }, config);
+    var nextPage = newFavoriteTicket(userId, 'page', { page: page + 1, query: query }, config, tickets);
     items.push(quickPostback('更多餐點', 'favpage', nextPage.id));
   }
   if (page || query) items.push(quickPostback('回到常用清單', 'favlist', '', 0));
   items.push(quickPostback('停用的餐點', 'favarchived', ''));
-  message.quickReply = { items: items }; return message;
+  message.quickReply = { items: items }; appendFavoriteTickets(tickets, config); return message;
 }
 
 function startFavoriteSave(food, wholeMeal, name, userId, config) {
@@ -146,6 +146,7 @@ function favoriteAdjustCard(ticket, config) {
 }
 
 function recordFavoriteTicket(event, ticket, config) {
+  var performanceStarted = Date.now(), performanceMarks = {};
   var favorite = checkedFavorite(ticket, config), data = JSON.parse(ticket.payload_json), items = JSON.parse(favorite.items_json);
   if (!Array.isArray(data.selection) || data.selection.length !== items.length || data.selection.some(function (q) { return !isFinite(q) || q < 0 || q > 20; }) || !data.selection.some(function (q) { return q > 0; })) throw new Error('請至少保留一项食品，份數最多20。');
   var userId = ticket.user_id, state = getConversationState(userId, config), date = validRecordDate(data.date || (state.nextMeal && state.nextMeal.date) || eventDate(event.timestamp, config), config);
@@ -161,8 +162,11 @@ function recordFavoriteTicket(event, ticket, config) {
       favorite_snapshot: stringifyJson({ name: favorite.name, shop: favorite.shop, portion: favorite.portion, item: item, multiplier: q }), user_note: '沿用常用餐點營養資料' }));
   });
   // Consume before mutations. An interrupted operation cannot be repeated by another click.
+  performanceMarks.prepare_ms = Date.now() - performanceStarted;
+  var commitStarted = Date.now();
   ticket.status = 'processing'; writeRecord('FavoriteTickets', ticket, config);
   commitRecordChanges(userId, changes, '記錄常用餐點：' + favorite.name, config);
+  performanceMarks.commit_ms = Date.now() - commitStarted;
   data.record_ids = changes.map(function (change) { return change.after.id; });
   ticket.payload_json = stringifyJson(data); ticket.status = 'used'; writeRecord('FavoriteTickets', ticket, config);
   favorite.usage_count = Number(favorite.usage_count || 0) + 1; favorite.last_used_at = nowIso(config); writeRecord('FavoriteMeals', favorite, config);
@@ -174,7 +178,8 @@ function recordFavoriteTicket(event, ticket, config) {
     favoriteButton('再記一份', 'favagain', favorite.id, favorite.version)
   ]);
   replyMessagesToLine(event.replyToken, [message], config);
-  rememberTurn(userId, '[常用餐點]', '已記錄 ' + favorite.name, config, { focusFoodId: changes[0].after.id });
+  rememberTurn(userId, '[常用餐點]', '已記錄 ' + favorite.name, config, focusMealChanges(getConversationState(userId, config), changes));
+  console.log(JSON.stringify({ metric: 'favorite-record', stages: performanceMarks, total_ms: Date.now() - performanceStarted, event_age_ms: Date.now() - Number(event.timestamp), items: changes.length }));
 }
 
 function favoriteInput(userId, mode, id, config) {
@@ -184,7 +189,7 @@ function favoriteInput(userId, mode, id, config) {
 function handleFavoriteText(event, config) {
   var text = String(event.message.text || '').trim(), userId = getEventUserId(event);
   if (matchesCompactCommand(text, ['常用', '常用餐點', '我的常用', '管理常用'])) {
-    var reset = getConversationState(userId, config); delete reset.favoriteInput; saveConversationState(userId, reset, config);
+    var reset = getConversationState(userId, config); if (reset.favoriteInput) { delete reset.favoriteInput; saveConversationState(userId, reset, config); }
     replyMessagesToLine(event.replyToken, [favoriteListMessage(userId, config, 0)], config); return true;
   }
   if (isRecordMealCommand(text)) {
@@ -225,7 +230,7 @@ function handleFavoriteText(event, config) {
 function handleFavoritePostback(event, action, id, value, config) {
   var userId = getEventUserId(event);
   try {
-    var state = getConversationState(userId, config); delete state.favoriteInput; saveConversationState(userId, state, config);
+    var state = getConversationState(userId, config); if (state.favoriteInput) { delete state.favoriteInput; saveConversationState(userId, state, config); }
     if (action === 'favlist') { replyMessagesToLine(event.replyToken, [favoriteListMessage(userId, config, value, id)], config); return; }
     if (action === 'favpage') {
       var pageTicket = getFavoriteTicket(id, userId, config);
@@ -292,4 +297,15 @@ function handleFavoritePostback(event, action, id, value, config) {
     ticket.status = 'superseded'; writeRecord('FavoriteTickets', ticket, config);
     replyMessagesToLine(event.replyToken, [favoriteAdjustCard(newFavoriteTicket(userId, 'record', data, config), config)], config);
   } catch (error) { replyConversation(event, safePublicError(error) + '\n輸入「常用餐點」重新選擇。', config); }
+}
+
+function appendFavoriteTickets(tickets, config) {
+  if (!tickets.length) return;
+  var lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try {
+    var sheet = getSheetByName("FavoriteTickets", config), headers = SHEET_SCHEMAS.FavoriteTickets;
+    var values = tickets.map(function (ticket) { return headers.map(function (key) { return ticket[key] === undefined || ticket[key] === null ? "" : ticket[key]; }); });
+    sheet.getRange(sheet.getLastRow() + 1, 1, values.length, headers.length).setValues(values);
+    SpreadsheetApp.flush();
+  } finally { lock.releaseLock(); }
 }

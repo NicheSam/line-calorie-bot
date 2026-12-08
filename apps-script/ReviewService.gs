@@ -128,12 +128,56 @@ function buildBehaviorEvidence(userId, range, config) {
     }), answers: reportReviewEvidence(userId, start, range.endDate, config) };
 }
 
-function queueReportRefresh(memory, config) {
+function reportDataHash(userId, endDate, config, tables) {
+  // Ignore journal versions and UI bookkeeping, but include all factual inputs used by reports.
+  var data = ['MealLogs', 'BodyMetrics', 'ReviewQuestions', 'UserProfile'].map(function (table) {
+    return (tables ? tables[table] : readSheetRows(table, config)).filter(function (row) {
+      return String(row.user_id) === String(userId) && (!row.date || normalizeSheetDate(row.date, config) <= endDate) &&
+        (table === 'UserProfile' || isActiveStatus(row.status));
+    }).map(function (row) {
+      var value = backupSheetRecord(row, table);
+      ['version', 'updated_at', 'question_rounds', 'answered_at'].forEach(function (key) { delete value[key]; });
+      return value;
+    }).sort(function (a, b) { return String(a.id || a.user_id).localeCompare(String(b.id || b.user_id)); });
+  });
+  return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, stringifyJson(data)));
+}
+
+function captureReportBaselines(userId, config, changes) {
+  var result = {}, byEnd = {}, tables = {};
+  var dates = changes.reduce(function (all, change) { return all.concat([change.before, change.after]); }, []).filter(function (row) { return row && row.date; }).map(function (row) { return normalizeSheetDate(row.date, config); });
+  var memories = readSheetRows('MemoryIndex', config).filter(function (row) {
+    return String(row.user_id) === String(userId) && dates.some(function (date) { return isDateInRange(date,
+      row.memory_type === 'weekly' ? addDaysToDateString(normalizeSheetDate(row.period_start, config), -21, config) : row.period_start, row.period_end, config); });
+  });
+  if (!memories.length) return result;
+  ['MealLogs', 'BodyMetrics', 'ReviewQuestions', 'UserProfile'].forEach(function (table) { tables[table] = readSheetRows(table, config); });
+  memories.forEach(function (row) {
+    var end = normalizeSheetDate(row.period_end, config);
+    result[row.id] = byEnd[end] || (byEnd[end] = reportDataHash(userId, end, config, tables));
+  });
+  return result;
+}
+
+function queueReportRefresh(memory, config, baselineHash, baselineFingerprint) {
   if (['daily', 'weekly'].indexOf(memory.memory_type) < 0) return;
   var id = memory.memory_type + ':' + memory.user_id + ':' + normalizeSheetDate(memory.period_start, config);
   var current = readSheetRows('ReportRefresh', config).filter(function (row) { return row.id === id; })[0];
+  var pending = current && current.status === 'pending';
   writeRecord('ReportRefresh', Object.assign({}, current || {}, { id: id, user_id: memory.user_id,
-    date: normalizeSheetDate(memory.period_start, config), status: 'pending', attempts: 0, error: '', revision: createUuid(), previous_conclusion: '', baseline_set: '' }), config);
+    date: normalizeSheetDate(memory.period_start, config), status: 'pending', attempts: 0, error: '', revision: createUuid(), previous_conclusion: '', baseline_set: '',
+    due_at: new Date(Date.now() + 10 * 60000).toISOString(),
+    baseline_hash: pending ? current.baseline_hash : baselineHash || '',
+    baseline_fingerprint: pending ? current.baseline_fingerprint : baselineFingerprint || '' }), config);
+}
+
+function isCurrentReportRefresh(job, config) {
+  var current = readSheetRows('ReportRefresh', config).filter(function (row) { return row.id === job.id; })[0];
+  return current && current.status === 'pending' && current.revision === job.revision;
+}
+
+function assertReportRefreshCurrent(config) {
+  if (config.refreshJob && !isCurrentReportRefresh(config.refreshJob, config)) throw new Error('Report refresh superseded by a newer edit');
 }
 
 function reportConclusion(markdown) {
@@ -143,23 +187,40 @@ function reportConclusion(markdown) {
 
 // Background refresh keeps the webhook fast; updates the existing Drive file and sends a short correction.
 function processReportRefresh(config) {
-  var jobs = readSheetRows('ReportRefresh', config).filter(function (row) { return row.status === 'pending' && Number(row.attempts || 0) < 3; }).slice(0, 1);
+  var jobs = readSheetRows('ReportRefresh', config).filter(function (row) { return row.status === 'pending' && Number(row.attempts || 0) < 3 && (!row.due_at || Date.parse(row.due_at) <= Date.now()); }).slice(0, 2);
   jobs.forEach(function (job) {
-    job.attempts = Number(job.attempts || 0) + 1; writeRecord('ReportRefresh', job, config);
+    if (!withRecordWriteLock(function () {
+      if (!isCurrentReportRefresh(job, config)) return false;
+      job.attempts = Number(job.attempts || 0) + 1; writeRecord('ReportRefresh', job, config); return true;
+    })) return;
     try {
       var receiptId = 'refresh:' + job.id + ':' + job.revision;
       var receipt = readSheetRows('ProcessedEvents', config).filter(function (row) { return row.id === receiptId; })[0];
       if (receipt) {
+        return withRecordWriteLock(function () {
+        if (!isCurrentReportRefresh(job, config)) return;
         if (!deliverStoredEvent(receipt, {}, config)) throw new Error('Report correction delivery pending');
         job.status = 'done'; job.error = ''; writeRecord('ReportRefresh', job, config); return;
+        });
       }
       var weekly = job.id.indexOf('weekly:') === 0, date = normalizeSheetDate(job.date, config);
       var old = readSheetRows('MemoryIndex', config).filter(function (row) { return String(row.user_id) === String(job.user_id) && row.memory_type === (weekly ? 'weekly' : 'daily') && normalizeSheetDate(row.period_start, config) === date; })[0];
+      if (old && job.baseline_hash && job.baseline_hash === reportDataHash(job.user_id, normalizeSheetDate(old.period_end, config), config)) {
+        return withRecordWriteLock(function () {
+        if (!isCurrentReportRefresh(job, config)) return;
+        old.fingerprint = job.baseline_fingerprint || ''; writeRecord('MemoryIndex', old, config);
+        job.status = 'done'; job.error = ''; writeRecord('ReportRefresh', job, config); return;
+        });
+      }
       var previous = old ? DriveApp.getFileById(old.drive_file_id).getBlob().getDataAsString('UTF-8') : '';
       if (!job.baseline_set) {
-        job.previous_conclusion = reportConclusion(previous); job.baseline_set = 'yes'; writeRecord('ReportRefresh', job, config);
+        job.previous_conclusion = reportConclusion(previous); job.baseline_set = 'yes';
+        withRecordWriteLock(function () { if (isCurrentReportRefresh(job, config)) writeRecord('ReportRefresh', job, config); });
       }
-      var memory = weekly ? generateWeeklyMemory(job.user_id, date, config) : generateDailyMemory(job.user_id, date, config);
+      var refreshConfig = Object.assign({}, config, { refreshJob: job });
+      var memory = weekly ? generateWeeklyMemory(job.user_id, date, refreshConfig) : generateDailyMemory(job.user_id, date, refreshConfig);
+      withRecordWriteLock(function () {
+      if (!isCurrentReportRefresh(job, config)) return;
       var conclusion = reportConclusion(memory.markdown);
       if (!weekly || conclusion !== job.previous_conclusion) {
         deliverReportOnce(receiptId, job.user_id, { type: 'text', text:
@@ -167,11 +228,13 @@ function processReportRefresh(config) {
           (conclusion ? '\n更新後判斷：' + truncateText(conclusion, 500) : '') + '\n完整回顧：' + memory.file.driveUrl }, config);
       }
       job.status = 'done'; job.error = '';
+      writeRecord('ReportRefresh', job, config);
+      });
     } catch (error) {
       job.error = truncateText(error.message || String(error), 500);
       if (job.attempts >= 3) job.status = 'failed';
       appendSystemEvent({ user_id: job.user_id, action_taken: 'report_refresh', success: false, error: job.error }, config);
     }
-    writeRecord('ReportRefresh', job, config);
+    withRecordWriteLock(function () { if (isCurrentReportRefresh(job, config)) writeRecord('ReportRefresh', job, config); });
   });
 }

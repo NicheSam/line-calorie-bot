@@ -75,7 +75,7 @@ function assignMealGroup(record, config) {
   }
 }
 
-function refreshRecordDates(records, userId, config) {
+function refreshRecordDates(records, userId, config, baselines) {
   var dates = {};
   records.forEach(function (row) { if (row && row.date) dates[normalizeSheetDate(row.date, config)] = true; });
   Object.keys(dates).forEach(function (date) { upsertDailySummary(calculateDailySummary(userId, date, config), config); });
@@ -84,9 +84,10 @@ function refreshRecordDates(records, userId, config) {
     if (String(row.user_id) !== String(userId)) return;
     if (Object.keys(dates).some(function (date) { return isDateInRange(date,
       row.memory_type === 'weekly' ? addDaysToDateString(normalizeSheetDate(row.period_start, config), -21, config) : row.period_start, row.period_end, config); })) {
+      var originalFingerprint = row.fingerprint;
       row.fingerprint = '';
       writeRecord('MemoryIndex', row, config);
-      queueReportRefresh(row, config);
+      queueReportRefresh(row, config, baselines && baselines[row.id], originalFingerprint);
     }
   });
 }
@@ -95,12 +96,27 @@ function invalidateUserPending(userId, config) {
   ['operation', 'meal_correction'].forEach(function (kind) { clearPendingActions(userId, kind, config); });
 }
 
+function withRecordWriteLock(work) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) throw new Error('資料正在更新，請稍後重試。');
+  try { return work(); } finally { SpreadsheetApp.flush(); lock.releaseLock(); }
+}
+
 function commitRecordChanges(userId, changes, description, config) {
+  return withRecordWriteLock(function () { return commitRecordChangesLocked(userId, changes, description, config); });
+}
+
+function commitRecordChangesLocked(userId, changes, description, config) {
   if (!changes.length) throw new Error('沒有可修改的資料。');
+  var baselines = captureReportBaselines(userId, config, changes);
   changes.forEach(function (change) {
     if (['MealLogs', 'BodyMetrics', 'UserProfile', 'ReviewQuestions', 'FavoriteMeals'].indexOf(change.table) < 0) throw new Error('Unsupported table');
     if (String(change.after.user_id) !== String(userId)) throw new Error('Record ownership mismatch');
     if (change.before && String(change.before.user_id) !== String(userId)) throw new Error('Record ownership mismatch');
+    if (change.before) {
+      var current = change.table === 'UserProfile' ? getUserProfile(userId, config) : ownedRecord(change.table, change.before.id, userId, config, true);
+      if (!current || stringifyJson(backupSheetRecord(current, change.table)) !== stringifyJson(backupSheetRecord(change.before, change.table))) throw new Error('資料剛有更新，請重新提出這次修改。');
+    }
     change.after.version = Number(change.before && change.before.version || 0) + 1;
   });
   var journal = { id: createUuid(), timestamp: nowIso(config), user_id: userId, action_type: 'record_change',
@@ -120,7 +136,7 @@ function commitRecordChanges(userId, changes, description, config) {
   var savedJournal = readSheetRows('UndoActions', config).filter(function (row) { return row.id === journal.id; })[0];
   resolveUndoAction(savedJournal._rowNumber, 'active', config);
   invalidateUserPending(userId, config);
-  refreshRecordDates(changes.reduce(function (all, change) { return all.concat([change.before, change.after]); }, []), userId, config);
+  refreshRecordDates(changes.reduce(function (all, change) { return all.concat([change.before, change.after]); }, []), userId, config, baselines);
   return changes.map(function (change) { return change.after; });
 }
 
@@ -180,7 +196,8 @@ function undoRecordChange(userId, undo, config) {
   resolveUndoAction(getLatestUndoAction(userId, config)._rowNumber, 'undo_completed', config);
   resolveUndoAction(undo._rowNumber, 'undone', config);
   rebaseUndoVersions(userId, payload.changes, inverse, config);
-  return '已復原：' + payload.description;
+  saveConversationState(userId, focusMealChanges(getConversationState(userId, config), inverse), config);
+  return '已復原\n' + describeChanges(inverse);
 }
 
 function rebaseUndoVersions(userId, originals, restoredChanges, config) {

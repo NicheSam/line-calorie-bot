@@ -55,7 +55,7 @@ function applyImageReference(event, id, mode, config) {
   var changes = [recordChange('MealLogs', target, row)];
   commitRecordChanges(userId, changes, mode === 'update' ? '依圖片修正' : '記錄圖片總計', config);
   reference.status = 'used'; writeRecord('ImageReferences', reference, config);
-  var state = getConversationState(userId, config); delete state.nextEvidence; delete state.imageReferenceId; state.focusFoodId = row.id; saveConversationState(userId, state, config);
+  var state = focusMealChanges(getConversationState(userId, config), changes); delete state.nextEvidence; delete state.imageReferenceId; saveConversationState(userId, state, config);
   replyMessagesToLine(event.replyToken, [buildRecordedFoodMessage(changes[0].after, calculateDailySummary(userId, row.date, config), target ? '已更新原食品' : '已記錄')], config);
 }
 

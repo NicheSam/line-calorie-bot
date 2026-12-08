@@ -47,27 +47,31 @@ function generateDailyMemory(userId, date, config) {
   if (review && !review.answer) markdown += '\n\n## 可補充的關鍵情境\n' + review.question;
   markdown += '\n\n' + buildReportFactsMarkdown(facts, false);
 
-  var file = saveDailyMemoryMarkdown(markdown, userId, date, config);
-  var now = nowIso(config);
+  var file = withRecordWriteLock(function () {
+    assertReportRefreshCurrent(config);
+    var savedFile = saveDailyMemoryMarkdown(markdown, userId, date, config);
+    var now = nowIso(config);
 
-  appendMemoryIndex({
-    id: createUuid(),
-    memory_type: 'daily',
-    user_id: userId,
-    fingerprint: fingerprint,
-    date: date,
-    period_start: date,
-    period_end: date,
-    drive_file_id: file.fileId,
-    drive_url: file.driveUrl,
-    title: 'Daily Memory｜' + date,
-    summary: extractMarkdownSummary(markdown, 800),
-    tags: 'daily,calorie,body_metric',
-    created_at: now,
-    updated_at: now,
-    source_logs_range: date
-  }, config);
+    appendMemoryIndex({
+      id: createUuid(),
+      memory_type: 'daily',
+      user_id: userId,
+      fingerprint: fingerprint,
+      date: date,
+      period_start: date,
+      period_end: date,
+      drive_file_id: savedFile.fileId,
+      drive_url: savedFile.driveUrl,
+      title: 'Daily Memory｜' + date,
+      summary: extractMarkdownSummary(markdown, 800),
+      tags: 'daily,calorie,body_metric',
+      created_at: now,
+      updated_at: now,
+      source_logs_range: date
+    }, config);
 
+    return savedFile;
+  });
   return {
     file: file,
     markdown: markdown,
@@ -127,27 +131,31 @@ function generateWeeklyMemory(userId, referenceDate, config) {
   markdown = (logs.length || bodyMetrics.length ? markdown :
     '## 下週行動\n先選三天記錄主要餐點；目前資料不足，暫不建議調低熱量目標。');
   markdown += '\n\n' + buildReportFactsMarkdown(facts, true);
-  var file = saveWeeklyMemoryMarkdown(markdown, userId, weekRange.startDate, weekRange.endDate, config);
-  var now = nowIso(config);
+  var file = withRecordWriteLock(function () {
+    assertReportRefreshCurrent(config);
+    var savedFile = saveWeeklyMemoryMarkdown(markdown, userId, weekRange.startDate, weekRange.endDate, config);
+    var now = nowIso(config);
 
-  appendMemoryIndex({
-    id: createUuid(),
-    memory_type: 'weekly',
-    user_id: userId,
-    fingerprint: fingerprint,
-    date: referenceDate || todayDate(config),
-    period_start: weekRange.startDate,
-    period_end: weekRange.endDate,
-    drive_file_id: file.fileId,
-    drive_url: file.driveUrl,
-    title: 'Weekly Memory｜' + weekRange.startDate + ' - ' + weekRange.endDate,
-    summary: extractMarkdownSummary(markdown, 800),
-    tags: 'weekly,calorie,body_metric,trend',
-    created_at: now,
-    updated_at: now,
-    source_logs_range: weekRange.startDate + '...' + weekRange.endDate
-  }, config);
+    appendMemoryIndex({
+      id: createUuid(),
+      memory_type: 'weekly',
+      user_id: userId,
+      fingerprint: fingerprint,
+      date: referenceDate || todayDate(config),
+      period_start: weekRange.startDate,
+      period_end: weekRange.endDate,
+      drive_file_id: savedFile.fileId,
+      drive_url: savedFile.driveUrl,
+      title: 'Weekly Memory｜' + weekRange.startDate + ' - ' + weekRange.endDate,
+      summary: extractMarkdownSummary(markdown, 800),
+      tags: 'weekly,calorie,body_metric,trend',
+      created_at: now,
+      updated_at: now,
+      source_logs_range: weekRange.startDate + '...' + weekRange.endDate
+    }, config);
 
+    return savedFile;
+  });
   return {
     file: file,
     markdown: markdown,

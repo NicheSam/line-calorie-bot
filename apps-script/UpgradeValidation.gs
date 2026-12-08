@@ -1,4 +1,18 @@
 // Synthetic validation only. No food/body writes, report files or LINE messages.
+function auditRecentFailedPhotos() {
+  var config = getConfig(), start = '2026-09-27T00:00:00+08:00', end = '2026-09-29T00:00:00+08:00';
+  var inbox = readSheetRows('WebhookInbox', config), foods = readSheetRows('MealLogs', config);
+  readSheetRows('ProcessedEvents', config).filter(function (r) { return new Date(r.timestamp) >= new Date(start) && new Date(r.timestamp) < new Date(end); }).forEach(function (r) {
+    var cp = JSON.parse(r.checkpoint_json || '{}'), q = inbox.filter(function (x) { return x.id === r.id; })[0];
+    if (r.status !== 'failed' && r.status !== 'needs_review') return;
+    console.log(JSON.stringify({ id: r.id, timestamp: r.timestamp, status: r.status, checkpoint: cp,
+      eventAvailable: Boolean(q && q.event_json), receivedAt: q ? q.timestamp : null,
+      nearby: foods.filter(function (f) { return String(f.user_id) === String(r.user_id) && Math.abs(new Date(f.timestamp) - new Date(r.timestamp)) < 15 * 60000; }).map(function (f) { return { id:f.id, name:f.meal_name, timestamp:f.timestamp, messageId:f.line_message_id, status:f.status }; }) }));
+  });
+  console.log(JSON.stringify({ existing: foods.filter(function (f) { return normalizeSheetDate(f.date, config) >= '2026-09-27'; }).map(function (f) { return { name:f.meal_name, timestamp:f.timestamp, date:normalizeSheetDate(f.date, config), status:f.status }; }),
+    reports: readSheetRows('MemoryIndex', config).filter(function (m) { return normalizeSheetDate(m.period_end, config) >= '2026-09-27'; }).map(function (m) { return { type:m.memory_type, start:m.period_start, end:m.period_end }; }) }));
+}
+
 function verifyPersonalMealScenarios() {
   var config = getConfig(); config.validationRun = true;
   var cases = [

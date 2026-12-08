@@ -174,4 +174,3 @@ function getDefaultFoodRules(config) {
 
   return rows;
 }
-

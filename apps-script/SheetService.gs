@@ -147,7 +147,7 @@ var SHEET_SCHEMAS = {
   FavoriteMeals: ['id', 'user_id', 'name', 'shop', 'portion', 'items_json', 'status', 'version', 'created_at', 'updated_at', 'usage_count', 'last_used_at'],
   FavoriteTickets: ['id', 'user_id', 'kind', 'payload_json', 'status', 'expires_at'],
   ReviewQuestions: ['id', 'user_id', 'date', 'question', 'food_ids_json', 'answer', 'answered_at', 'status', 'version', 'question_rounds'],
-  ReportRefresh: ['id', 'user_id', 'date', 'status', 'attempts', 'error', 'revision', 'previous_conclusion', 'baseline_set'],
+  ReportRefresh: ['id', 'user_id', 'date', 'status', 'attempts', 'error', 'revision', 'previous_conclusion', 'baseline_set', 'due_at', 'baseline_hash', 'baseline_fingerprint'],
   ProcessedEvents: ['id', 'user_id', 'timestamp', 'status', 'result_json', 'delivery_status', 'retry_key', 'checkpoint_json'],
   WebhookInbox: ['id', 'user_id', 'timestamp', 'event_json', 'status', 'attempts', 'error'],
   WebhookDebug: [
@@ -730,6 +730,8 @@ function backupSheetRecord(row, sheetName) {
 
   headers.forEach(function (header) {
     backup[header] = row[header] === undefined || row[header] === null ? '' : row[header];
+    if (backup[header] !== '' && /^(date|period_start|period_end)$/.test(header)) backup[header] = normalizeSheetDate(backup[header], { timezone: 'Asia/Taipei' });
+    if (backup[header] !== '' && /^(timestamp|eaten_at|created_at|updated_at|answered_at|expires_at|due_at)$/.test(header) && isFinite(new Date(backup[header]).getTime())) backup[header] = eventTimestampIso(new Date(backup[header]).getTime(), { timezone: 'Asia/Taipei' });
   });
 
   return backup;
@@ -903,6 +905,11 @@ function normalizeSheetDate(value, config) {
   }
 
   var text = String(value || '').trim();
+  // JSON serializes sheet Date cells as UTC instants. Restore the calendar day in the sheet timezone.
+  if (/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) {
+    var instant = new Date(text);
+    if (!isNaN(instant.getTime())) return Utilities.formatDate(instant, config.timezone, 'yyyy-MM-dd');
+  }
 
   if (/^\d{4}-\d{2}-\d{2}/.test(text)) {
     return text.slice(0, 10);
