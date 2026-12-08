@@ -6,8 +6,14 @@ function measureFavoriteListPerformance() {
   var rows = readSheetRows("FavoriteMeals", config).filter(function (row) { return isActiveStatus(row.status); });
   if (!rows.length) throw new Error("No active favorites for measurement");
   var started = Date.now();
-  var message = favoriteListMessage(rows[0].user_id, config, 0);
-  console.log(JSON.stringify({ test: "favorite-list", cards: message.contents ? message.contents.contents.length : 0, duration_ms: Date.now() - started, sent_messages: 0, created_meal_records: 0 }));
+  var messages = favoriteListMessage(rows[0].user_id, config, 0);
+  console.log(JSON.stringify({ test: "favorite-list", messages: messages.length, bubbles: messages.reduce(function (n, m) { return n + (m.contents ? m.contents.contents.length : 0); }, 0), duration_ms: Date.now() - started, sent_messages: 0, created_meal_records: 0 }));
+}
+
+function favoriteValidationEntries(messages) {
+  var entries = [];
+  messages.forEach(function (m) { if (m.contents) m.contents.contents.forEach(function (bubble) { entries = entries.concat(bubble.body.contents.filter(function (node) { return node.type === "box"; })); }); });
+  return entries;
 }
 
 function verifyFavoriteFastPath() {
@@ -20,24 +26,32 @@ function verifyFavoriteFastPath() {
     ownedRecord = function () { throw new Error("Unexpected table reread"); };
     function check(ok, message) { if (!ok) throw new Error(message); }
     function fixture(i) { return { id: "f" + i, user_id: "test-user", version: 2, name: "Food " + i, shop: "Shop", portion: "1", updated_at: "2026-11-16", items_json: JSON.stringify([{name:"Item",calories:100,protein:5,carbs:10,fat:4}]) }; }
-    [0,1,5,6].forEach(function (count) {
+    [0,1,5,6,40].forEach(function (count) {
       rows = Array.from({length:count},function (_,i) { return fixture(i); }); batches = [];
-      var message = favoriteListMessage("test-user", {}, 0), tickets = batches[0];
+      var messages = favoriteListMessage("test-user", {}, 0), tickets = batches[0];
       check(batches.length === 1, "One batch per list");
-      check(tickets.length === Math.min(count,5) + (count > 5 ? 1 : 0), "Ticket count");
+      check(tickets.length === (count <= 5 ? count : 0), "Ticket count");
       check(new Set(tickets.map(function(t){return t.id;})).size === tickets.length, "Unique tickets");
-      if (count) message.contents.contents.forEach(function(card,i) {
+      check(messages[messages.length - 1].quickReply && messages.slice(0, -1).every(function (m) { return !m.quickReply; }), "Quick reply on last message only");
+      if (count && count <= 5) messages[0].contents.contents.forEach(function(card,i) {
         check(card.footer.contents[0].action.data.indexOf(tickets[i].id)>=0, "Button ticket binding");
         var data=JSON.parse(tickets[i].payload_json);
         check(data.favorite_id === rows[i].id && data.version === 2 && data.selection[0] === 1 && tickets[i].user_id === "test-user", "Ownership version and quantity");
       });
+      if (count > 5) {
+        var entries = favoriteValidationEntries(messages);
+        check(entries.length === count && entries.every(function (entry, i) {
+          var b = entry.contents[1].contents.map(function (button) { return button.action.data; });
+          return new RegExp("^v2\\|favquick\\|[0-9a-f]{8}\\.f" + i + "\\|2$").test(b[0]) && b[1] === "v2|favadjustq|f" + i + "|2" && b[2] === "v2|favmanage|f" + i + "|2";
+        }), "Every favorite listed once, in order, with record/adjust/manage buttons");
+      }
     });
-    var page = favoriteListMessage("test-user",{},1); check(page.contents.contents.length === 1,"Second page");
-    var search = favoriteListMessage("test-user",{},0,"Food 2"); check(search.contents.contents.length === 1,"Search");
+    var search = favoriteListMessage("test-user",{},0,"Food 2"); check(favoriteValidationEntries(search).length === 11,"Search lists Food 2 and Food 20-29");
+    var few = favoriteListMessage("test-user",{},0,"Food 39"); check(few[0].contents.contents.length === 1 && few[0].contents.contents[0].footer,"Few matches show a full card");
     appendFavoriteTickets=function(){throw new Error("Storage failed");};
     var rejected=false; try { favoriteListMessage("test-user",{},0); } catch(e) { rejected=e.message === "Storage failed"; }
     check(rejected,"Do not return cards before successful storage");
-    console.log("PASS: empty/list/page/search, ticket ownership/version/quantity, unique IDs, persisted button binding, storage failure propagation; zero LINE messages and meal writes.");
+    console.log("PASS: empty/cards/full list/search, ticket ownership/version/quantity, unique IDs, persisted button binding, storage failure propagation; zero LINE messages and meal writes.");
   } finally { activeFavorites=originalActive; appendFavoriteTickets=originalAppend; appendRowObject=originalSingle; ownedRecord=originalOwned; }
 }
 

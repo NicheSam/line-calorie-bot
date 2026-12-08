@@ -14,7 +14,7 @@ function processDirectWebhook(event, config) {
   var body = JSON.parse(raw);
   if (!Array.isArray(body.events) || body.events.length > 100) throw new Error('Invalid events');
   if (PropertiesService.getScriptProperties().getProperty('SCHEMA_VERSION') !== SCHEMA_VERSION) throw new Error('Run setupSheets first');
-  var duplicates = [], intakeLock = LockService.getScriptLock();
+  var duplicates = [], fast = [], intakeLock = LockService.getScriptLock();
   if (!intakeLock.tryLock(20000)) throw new Error('Webhook intake busy');
   try {
     var queued = readSheetRows('WebhookInbox', config);
@@ -22,6 +22,13 @@ function processDirectWebhook(event, config) {
       if (!isPermittedWebhookEvent(item, config)) return;
       var id = item.webhookEventId || (item.message && item.message.id);
       if (!id) throw new Error('Missing event ID');
+      if (isStaleWebhookEvent(item)) {
+        // Dedup rows for finished events are pruned after WEBHOOK_KEEP_DAYS, so a
+        // late redelivery could otherwise be recorded again.
+        console.log(JSON.stringify({ metric: 'stale-event-ignored', event_id: String(id), age_ms: Date.now() - Number(item.timestamp) }));
+        duplicates.push({ id: id, stale: true });
+        return;
+      }
       var existing = queued.filter(function (row) { return String(row.id) === String(id); })[0];
       if (existing) {
         if (String(existing.user_id) !== getEventUserId(item)) throw new Error('Event ownership mismatch');
@@ -31,12 +38,77 @@ function processDirectWebhook(event, config) {
       var encoded = stringifyJson(item);
       if (encoded.length > 45000) throw new Error('Event exceeds storage limit');
       var row = { id: id, user_id: getEventUserId(item), timestamp: nowIso(config), event_json: encoded, status: 'pending', attempts: 0 };
+      var kind = fastLaneKind(item);
+      // Claimed rows are skipped by the queue; this execution handles them below.
+      if (kind) { row.status = 'claimed'; fast.push({ row: row, kind: kind }); }
       appendRowObject('WebhookInbox', row, config); queued.push(row);
     });
   } finally { SpreadsheetApp.flush(); intakeLock.releaseLock(); }
+  var fastResults = runFastLane(fast, config);
   var result = drainWebhookInbox(config);
-  result.results = duplicates.concat(result.results || []);
+  result.results = duplicates.concat(fastResults, result.results || []);
   return result;
+}
+
+// Fixed operations that never call AI and do not depend on earlier messages
+// having finished. They skip the queue, so a photo still being read by Gemini
+// does not delay them. Edit, undo and free text stay in order: their meaning
+// depends on what the earlier photo recorded.
+function fastLaneKind(event) {
+  if (event.type === 'postback') {
+    var parts = String(event.postback && event.postback.data || '').split('|'), action = parts[1] || '';
+    if (parts[0] !== 'v2') return '';
+    if (action === 'favrecord' || action === 'favquick') return 'totals';
+    if (action.indexOf('fav') === 0 || ['confirm', 'cancel', 'more', 'delete', 'delete_body'].indexOf(action) >= 0) return 'plain';
+    return '';
+  }
+  if (event.type !== 'message' || !event.message || event.message.type !== 'text') return '';
+  var text = String(event.message.text || '').trim();
+  if (isDailySummaryCommand(text)) return 'totals';
+  if (matchesCompactCommand(text, ['常用', '常用餐點', '我的常用', '管理常用']) || isRecordMealCommand(text)) return 'plain';
+  return '';
+}
+
+// A claimed row whose execution died goes back to the queue after this long
+// (an Apps Script execution cannot run longer than 6 min).
+var FAST_LANE_CLAIM_MS = 6 * 60 * 1000;
+var FAST_LANE_LOCK_WAIT_MS = 20000;
+var QUEUE_LOCK_WAIT_MS = 30000;
+
+function runFastLane(items, config) {
+  if (!items.length) return [];
+  // The event lock is free while the queue waits for Gemini; the rest of the
+  // time a queued event is writing and this waits (the daily prune takes it too).
+  // Taken per event, so a long batch never holds it for long.
+  var results = [], fallback = false;
+  items.forEach(function (item) {
+    if (!fallback && !acquireEventLock(FAST_LANE_LOCK_WAIT_MS)) fallback = true;
+    if (fallback) {
+      // Still busy: fall back to the normal queue rather than run alongside it.
+      item.row.status = 'pending'; writeRecord('WebhookInbox', item.row, config); return;
+    }
+    try { results.push(processInboxRow(item.row, config, { fast: true, note: item.kind === 'totals' ? fastLaneWaitingNote(item.row, config) : '' })); }
+    finally { ACTIVE_EVENT = null; releaseEventLock(); }
+  });
+  return results;
+}
+
+// Totals shown now do not include messages still waiting in the queue.
+function fastLaneWaitingNote(row, config) {
+  // An event whose records are already written (a journal carries its id) is
+  // counted in the totals even if its reply has not gone out yet.
+  var written = {};
+  var waiting = readSheetRows('WebhookInbox', config).filter(function (other) {
+    return other.status === 'pending' && String(other.user_id) === String(row.user_id) && String(other.id) !== String(row.id);
+  });
+  if (!waiting.length) return '';
+  readSheetRows('UndoActions', config).forEach(function (journal) { if (journal.event_id) written[String(journal.event_id)] = true; });
+  waiting = waiting.filter(function (other) { return !written[String(other.id)]; });
+  if (!waiting.length) return '';
+  var photos = waiting.filter(function (other) {
+    try { var event = JSON.parse(other.event_json); return event.message && event.message.type === 'image'; } catch (error) { return false; }
+  }).length;
+  return (photos === waiting.length ? '還有 ' + photos + ' 張照片辨識中' : '還有 ' + waiting.length + ' 則訊息處理中') + '，今日累計尚未包含，完成後會另外回覆。';
 }
 
 function constantTimeTextEqual(a, b) {
@@ -46,46 +118,88 @@ function constantTimeTextEqual(a, b) {
   return diff === 0;
 }
 
+// Stop picking up new events after this long; one event can still take ~1 min
+// and Apps Script kills an execution at 6 min.
+var INBOX_DRAIN_BUDGET_MS = 3.5 * 60 * 1000;
+
+// Older than the dedup window minus a one-day margin. Events already in the
+// inbox keep being processed; only new arrivals are checked.
+function isStaleWebhookEvent(event) {
+  var timestamp = Number(event && event.timestamp);
+  return isFinite(timestamp) && timestamp > 0 && Date.now() - timestamp > (WEBHOOK_KEEP_DAYS - 1) * 24 * 60 * 60 * 1000;
+}
+
+function pendingInboxRows(config) {
+  var cutoff = Date.now() - FAST_LANE_CLAIM_MS;
+  return readSheetRows('WebhookInbox', config).filter(function (row) {
+    if (row.status === 'pending') return true;
+    var claimedAt = row.timestamp instanceof Date ? row.timestamp.getTime() : new Date(row.timestamp).getTime();
+    return row.status === 'claimed' && isFinite(claimedAt) && claimedAt < cutoff;
+  });
+}
+
 function drainWebhookInbox(config) {
   // All deployments execute as the project owner. Processing and short intake
   // use different locks so a slow AI request cannot discard a second upload.
-  var lease = acquireInboxLease();
-  if (!lease) return { ok: true, queued: true, results: [] };
-  try {
-    var pending = readSheetRows('WebhookInbox', config).filter(function (row) { return row.status === 'pending'; }).slice(0, 3);
-    var results = pending.map(function (row) {
-      if (Number(row.attempts || 0) >= 5) {
-        row.status = 'needs_review'; row.error = 'Retry limit reached after interruption';
-        writeRecord('WebhookInbox', row, config);
-        return { id: row.id, needsReview: true, delivered: false };
+  // The lease holder keeps taking newly queued events (oldest first) so a
+  // message sent during a slow photo is answered right after it, instead of
+  // waiting for the 1-minute trigger. Each event is tried at most once per
+  // drain; failures are retried by later drains as before.
+  var started = Date.now(), tried = {}, results = [], gotLease = false;
+  while (Date.now() - started < INBOX_DRAIN_BUDGET_MS) {
+    var lease = acquireInboxLease();
+    if (!lease) break; // Another execution is draining and will pick up new rows.
+    gotLease = true;
+    try {
+      while (Date.now() - started < INBOX_DRAIN_BUDGET_MS) {
+        var next = pendingInboxRows(config).filter(function (row) { return !tried[String(row.id)]; })[0];
+        if (!next) break;
+        tried[String(next.id)] = true;
+        // A fast-lane event holds the lock for a few seconds at most; if it is
+        // still busy, the next drain (or the 1-minute trigger) takes this row.
+        if (!acquireEventLock(QUEUE_LOCK_WAIT_MS)) continue;
+        try { results.push(processInboxRow(next, config)); } finally { releaseEventLock(); }
       }
-      row.attempts = Number(row.attempts || 0) + 1;
-      writeRecord('WebhookInbox', row, config);
-      try {
-        var result = processDurableEvent(JSON.parse(row.event_json), config);
-        row.status = result.delivered === false ? (row.attempts >= 5 ? 'needs_review' : 'pending') : 'done';
-        if (result.needsReview) row.status = 'needs_review';
-        row.error = result.delivered === false ? 'Delivery pending' : '';
-        if (row.status === 'done') row.event_json = '';
-        writeRecord('WebhookInbox', row, config);
-        return result;
-      } catch (error) {
-        row.status = row.attempts >= 5 ? 'needs_review' : 'pending';
-        row.error = 'Processing interrupted; inspect ProcessedEvents';
-        writeRecord('WebhookInbox', row, config);
-        return { id: row.id, delivered: false };
-      } finally { ACTIVE_EVENT = null; }
-    });
-    return { ok: results.every(function (result) { return result.delivered !== false; }), results: results };
-  } finally {
-    ACTIVE_EVENT = null;
-    SpreadsheetApp.flush();
-    releaseInboxLease(lease);
+    } finally {
+      ACTIVE_EVENT = null;
+      try { SpreadsheetApp.flush(); } finally { releaseInboxLease(lease); }
+    }
+    // An event queued while the lease was being released found it busy; take it now.
+    if (!pendingInboxRows(config).some(function (row) { return !tried[String(row.id)]; })) break;
   }
+  if (!gotLease) return { ok: true, queued: true, results: [] };
+  return { ok: results.every(function (result) { return result.delivered !== false; }), results: results };
+}
+
+function processInboxRow(row, config, options) {
+  if (Number(row.attempts || 0) >= 5) {
+    row.status = 'needs_review'; row.error = 'Retry limit reached after interruption';
+    writeRecord('WebhookInbox', row, config);
+    return { id: row.id, needsReview: true, delivered: false };
+  }
+  row.attempts = Number(row.attempts || 0) + 1;
+  writeRecord('WebhookInbox', row, config);
+  try {
+    var result = processDurableEvent(JSON.parse(row.event_json), config, options);
+    row.status = result.delivered === false ? (row.attempts >= 5 ? 'needs_review' : 'pending') : 'done';
+    if (result.needsReview) row.status = 'needs_review';
+    row.error = result.lockLost ? 'Event lock lost; will retry' : result.delivered === false ? 'Delivery pending' : '';
+    if (row.status === 'done') row.event_json = '';
+    writeRecord('WebhookInbox', row, config);
+    return result;
+  } catch (error) {
+    row.status = row.attempts >= 5 ? 'needs_review' : 'pending';
+    row.error = 'Processing interrupted; inspect ProcessedEvents';
+    writeRecord('WebhookInbox', row, config);
+    return { id: row.id, delivered: false };
+  } finally { ACTIVE_EVENT = null; }
 }
 
 function scheduledWebhookInboxJob() {
-  return drainWebhookInbox(getConfig());
+  var config = getConfig();
+  var result = drainWebhookInbox(config);
+  pruneWebhookTablesDaily(config);
+  return result;
 }
 
 function setupWebhookInboxTrigger() {
@@ -101,8 +215,10 @@ function isPermittedWebhookEvent(event, config) {
     ['message', 'postback', 'follow'].indexOf(event.type) >= 0);
 }
 
-function processDurableEvent(event, config) {
+function processDurableEvent(event, config, options) {
+  options = options || {};
   var requestStarted = Date.now(), handlerStarted = 0, handlerFinished = 0;
+  SHEET_READ_STATS = { count: 0, ms: 0 };
   var userId = getEventUserId(event);
   if (!userId || !event.source || event.source.type !== 'user' ||
       (config.allowedUserIds.length && config.allowedUserIds.indexOf(userId) < 0)) return { ignored: true };
@@ -132,8 +248,11 @@ function processDurableEvent(event, config) {
   try {
     handlerStarted = Date.now();
     processLineEvent(event, config);
+    if (EVENT_LOCK_LOST) return eventLockLostResult(stored, id, config);
     stored.status = 'done';
+    if (options.note && ACTIVE_EVENT.messages.length < 5) ACTIVE_EVENT.messages.push({ type: 'text', text: options.note });
   } catch (error) {
+    if (EVENT_LOCK_LOST) return eventLockLostResult(stored, id, config);
     stored.status = 'failed';
     var journals = readSheetRows('UndoActions', config).filter(function (row) { return row.event_id === id; });
     var phase = journals.length ? '這筆可能已寫入；請先查看今日紀錄，避免重複新增。' : event.message && event.message.type === 'image' ? '這次尚未新增餐點；其他照片仍會繼續處理。' : '這次操作未完成。';
@@ -148,8 +267,25 @@ function processDurableEvent(event, config) {
   SpreadsheetApp.flush();
   ACTIVE_EVENT = null;
   var deliveryStarted = Date.now(), delivered = deliverStoredEvent(stored, event, config);
-  console.log(JSON.stringify({ metric: 'dialogue-latency', event_id: String(id), status: stored.status, delivered: delivered, before_handler_ms: handlerStarted - Number(event.timestamp), handler_ms: handlerFinished - handlerStarted, persist_ms: deliveryStarted - handlerFinished, delivery_ms: Date.now() - deliveryStarted, total_ms: Date.now() - requestStarted, event_age_ms: Date.now() - Number(event.timestamp) }));
+  console.log(JSON.stringify({ metric: 'dialogue-latency', event_id: String(id), status: stored.status, delivered: delivered, before_handler_ms: handlerStarted - Number(event.timestamp), handler_ms: handlerFinished - handlerStarted, persist_ms: deliveryStarted - handlerFinished, delivery_ms: Date.now() - deliveryStarted, total_ms: Date.now() - requestStarted, event_age_ms: Date.now() - Number(event.timestamp), full_sheet_reads: SHEET_READ_STATS.count, full_sheet_read_ms: SHEET_READ_STATS.ms, event_type: event.message ? event.message.type : event.type, lane: options.fast ? 'fast' : 'queue' }));
   return { id: id, status: stored.status, delivered: delivered };
+}
+
+// The event lost the event lock part-way (see withoutEventLock): send nothing and
+// write nothing else; the queue runs it again. 'retryable' when no record change
+// was committed, otherwise left 'processing' for the usual recovery check.
+function eventLockLostResult(stored, id, config) {
+  ACTIVE_EVENT = null;
+  var committed;
+  EVENT_LOCK_LOST = false; // reading the journal is harmless without the lock
+  try { committed = readSheetRows('UndoActions', config).some(function (row) { return String(row.event_id) === String(id); }); }
+  finally { EVENT_LOCK_LOST = true; }
+  var latest = readSheetRows('ProcessedEvents', config).filter(function (row) { return String(row.id) === String(id); })[0];
+  stored.checkpoint_json = latest ? latest.checkpoint_json : ''; // keep a photo's saved result
+  stored.status = committed ? 'processing' : 'retryable'; stored.result_json = '[]';
+  writeRecord('ProcessedEvents', stored, config);
+  console.log(JSON.stringify({ metric: 'event-lock-lost', event_id: String(id), committed: committed }));
+  return { id: id, delivered: false, lockLost: true };
 }
 
 function safePublicError(error) {

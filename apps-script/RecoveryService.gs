@@ -1,7 +1,9 @@
 // A script-scoped lease covers web-app and trigger executions regardless of user context.
+// The script lock is also held during record commits and webhook intake, which
+// can take several seconds; a 1 s wait used to leave events for the trigger.
 function acquireInboxLease() {
   var lock = LockService.getScriptLock();
-  if (!lock.tryLock(1000)) return null;
+  if (!lock.tryLock(10000)) return null;
   try {
     var props = PropertiesService.getScriptProperties(), previous = JSON.parse(props.getProperty('INBOX_LEASE') || '{}');
     if (previous.until > Date.now()) return null;
@@ -11,12 +13,95 @@ function acquireInboxLease() {
 }
 
 function releaseInboxLease(token) {
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(1000)) return;
+  // Never skip the release: an unreleased lease blocks every message for 8 min.
+  // Only this token's owner clears it, so clearing without the lock is safe.
+  var lock = LockService.getScriptLock(), locked = lock.tryLock(10000);
   try {
     var props = PropertiesService.getScriptProperties(), current = JSON.parse(props.getProperty('INBOX_LEASE') || '{}');
     if (current.token === token) props.setProperty('INBOX_LEASE', '{}');
-  } finally { lock.releaseLock(); }
+  } finally { if (locked) lock.releaseLock(); }
+}
+
+// Event lock: one LINE event at a time reads and writes records and conversation
+// state, whether it came through the queue or the fast lane. It is released while
+// waiting for Gemini (withoutEventLock), which is when fixed operations get to run.
+// Kept in ScriptProperties so scheduled reports, which hold the user lock while
+// calling Gemini, never block LINE events.
+var EVENT_LOCK_TOKEN = null;
+var EVENT_LOCK_UNTIL = 0;
+var EVENT_LOCK_LOST = false;
+var EVENT_LOCK_MS = 3 * 60 * 1000; // an execution that dies holding it frees it after this
+var EVENT_LOCK_RENEW_MS = 60000;   // renew when less than this is left
+var EVENT_LOCK_REACQUIRE_MS = 60000;
+// After losing the lock an event may only touch its own bookkeeping rows; the inbox
+// lease, which it still holds, keeps the daily prune from moving them.
+var EVENT_LOCK_LOST_SHEETS = ['ProcessedEvents', 'WebhookInbox', 'ApiUsage'];
+
+function acquireEventLock(waitMs) {
+  if (EVENT_LOCK_TOKEN) return true;
+  var deadline = Date.now() + waitMs;
+  for (;;) {
+    var lock = LockService.getScriptLock();
+    if (lock.tryLock(Math.max(1, Math.min(5000, deadline - Date.now())))) {
+      try {
+        var props = PropertiesService.getScriptProperties(), current = JSON.parse(props.getProperty('EVENT_LOCK') || '{}');
+        if (!(current.until > Date.now())) {
+          var token = createUuid(), until = Date.now() + EVENT_LOCK_MS;
+          props.setProperty('EVENT_LOCK', stringifyJson({ token: token, until: until }));
+          EVENT_LOCK_TOKEN = token; EVENT_LOCK_UNTIL = until; EVENT_LOCK_LOST = false; return true;
+        }
+      } finally { lock.releaseLock(); }
+    }
+    if (Date.now() >= deadline) return false;
+    Utilities.sleep(300);
+  }
+}
+
+function releaseEventLock() {
+  EVENT_LOCK_LOST = false; // the event is over
+  if (!EVENT_LOCK_TOKEN) return;
+  var token = EVENT_LOCK_TOKEN; EVENT_LOCK_TOKEN = null; EVENT_LOCK_UNTIL = 0;
+  // Only the owner clears it, so clearing without the script lock is safe (as with the lease).
+  var lock = LockService.getScriptLock(), locked = lock.tryLock(10000);
+  try {
+    var props = PropertiesService.getScriptProperties(), current = JSON.parse(props.getProperty('EVENT_LOCK') || '{}');
+    if (current.token === token) props.setProperty('EVENT_LOCK', '{}');
+  } finally { if (locked) lock.releaseLock(); }
+}
+
+// Run slow network work without holding the event lock. Anything read before
+// this call may be stale afterwards; re-read state before writing it back.
+function withoutEventLock(work) {
+  if (!EVENT_LOCK_TOKEN) return work();
+  releaseEventLock();
+  try { return work(); } finally {
+    // Not thrown: a handler's catch could swallow it and go on writing. Every
+    // sheet access checks the flag instead (checkEventLock), and
+    // processDurableEvent leaves the event for the queue to retry.
+    if (!acquireEventLock(EVENT_LOCK_REACQUIRE_MS)) EVENT_LOCK_LOST = true;
+  }
+}
+
+var EVENT_LOCK_LOST_MESSAGE = '系統忙碌，這次未完成，稍後會自動重試。';
+
+// Called on every sheet access (getSheetByName). Renews the lock before it runs
+// out and stops all other sheet work once it is no longer this execution's.
+function checkEventLock(sheetName) {
+  if (EVENT_LOCK_TOKEN && Date.now() > EVENT_LOCK_UNTIL - EVENT_LOCK_RENEW_MS) renewEventLock();
+  if (EVENT_LOCK_LOST && EVENT_LOCK_LOST_SHEETS.indexOf(sheetName) < 0) throw new Error(EVENT_LOCK_LOST_MESSAGE);
+}
+
+// No script lock needed: nobody else can take a lock that has not expired, and an
+// expired one is never renewed. (The caller may already hold the script lock.)
+function renewEventLock() {
+  var props = PropertiesService.getScriptProperties(), current = JSON.parse(props.getProperty('EVENT_LOCK') || '{}');
+  if (Date.now() < EVENT_LOCK_UNTIL && current.token === EVENT_LOCK_TOKEN) {
+    EVENT_LOCK_UNTIL = Date.now() + EVENT_LOCK_MS;
+    props.setProperty('EVENT_LOCK', stringifyJson({ token: EVENT_LOCK_TOKEN, until: EVENT_LOCK_UNTIL }));
+  } else {
+    console.log(JSON.stringify({ metric: 'event-lock-expired', active_event: ACTIVE_EVENT ? String(ACTIVE_EVENT.id) : '' }));
+    EVENT_LOCK_TOKEN = null; EVENT_LOCK_UNTIL = 0; EVENT_LOCK_LOST = true;
+  }
 }
 
 function imageCheckpoint(config, update) {

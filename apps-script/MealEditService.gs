@@ -20,6 +20,13 @@ function mealTimeFields(food, action, config) {
     fields.context_json = stringifyJson(context);
   }
   if (fields.date && fields.date !== oldDate) fields.meal_group_id = createUuid();
+  // Foods moved to the same eaten_at belong to the same meal (one at a time or in a batch).
+  if (fields.eaten_at && !action.group_id && !action.label) {
+    var sameTime = getActiveMealLogsByDate(food.user_id, fields.date || oldDate, config).filter(function (row) {
+      return row.id !== food.id && row.eaten_at && eventTimestampIso(Date.parse(row.eaten_at), config) === fields.eaten_at;
+    })[0];
+    if (sameTime) { fields.meal_group_id = mealGroupKey(sameTime); fields.meal_label = sameTime.meal_label || '用餐'; }
+  }
   if (action.group_id) {
     var group = getActiveMealLogsByDate(food.user_id, fields.date || oldDate, config).filter(function (row) { return mealGroupKey(row) === action.group_id; })[0];
     if (!group) throw new Error('找不到指定日期的餐次。');
@@ -38,8 +45,15 @@ function focusMealChanges(state, changes) {
     state.focusFoodIds = foods.map(function (change) { return change.after.id; });
     state.focusUpdatedAt = Date.now();
     state.pendingMacroEdit = null;
-    state.editFoodTarget = foods.length === 1 ? { id: foods[0].after.id, version: Number(foods[0].after.version || 0), expiresAt: Date.now() + 30 * 60000 } : null;
-    delete state.clarification;
+    // The edit lock is created only by 修正這筆 (or a direct macro edit). Saving the
+    // locked food keeps it current; any other change (a new photo, another food) ends it.
+    // Locking after every photo blocked multi-food requests for 30 minutes.
+    var locked = state.editFoodTarget && foods.filter(function (change) { return change.after.id === state.editFoodTarget.id; })[0];
+    // null, not delete: rememberTurn merges this object into the stored state, where a
+    // missing key would keep the old lock (and the old clarification).
+    if (locked) state.editFoodTarget = { id: locked.after.id, version: Number(locked.after.version || 0), expiresAt: Date.now() + 30 * 60000 };
+    else state.editFoodTarget = null;
+    state.clarification = null;
   }
   return state;
 }
@@ -143,6 +157,28 @@ function verifyMealEditUnderstanding() {
   console.log('PASS: meal context, re-estimation, combined time/calorie edit and undo. No personal records changed.');
 }
 
+// Live AI, synthetic data only (no records, no LINE messages): the food chosen with
+// 修正這筆 wins over an older record with the same name (2026-11-21 conversation).
+function verifyEditTargetUnderstanding() {
+  var config = getConfig();
+  var data = { today: '2026-11-21', calendar_today: '2026-11-21',
+    state: { focusFoodId: 'duck-new', focusFoodIds: ['duck-new'], focusUpdatedAt: Date.now(), history: [] },
+    editing: { id: 'duck-new', name: '鴨肉飯便當', date: '2026-11-21' },
+    foods: [
+      { id: 'duck-old', name: '鴨肉飯便當', date: '2026-11-15', uploaded_at: '2026-11-15T12:10:00+08:00', eaten_at: null, calories: 600, protein: 25, carbs: 78, fat: 20 },
+      { id: 'duck-new', name: '鴨肉飯便當', date: '2026-11-21', uploaded_at: '2026-11-21T14:03:00+08:00', eaten_at: null, calories: 580, protein: 24, carbs: 75, fat: 20 },
+      { id: 'soup', name: '當歸鴨肉湯', date: '2026-11-21', uploaded_at: '2026-11-21T14:04:00+08:00', eaten_at: null, calories: 280, protein: 22, carbs: 10, fat: 16 }
+    ], report_questions: [], body: [], memories: [], favorite_meals: [] };
+  ['改昨天晚上10點', '鴨肉飯便當改昨天晚上10點'].forEach(function (text, index) {
+    var result = understandConversation(text, 'synthetic-user', config, data);
+    var ops = result.intent === 'batch' ? result.operations : [result];
+    if (ops.length !== 1 || ['correct_food', 'move_food'].indexOf(ops[0].intent) < 0 || ops[0].target_id !== 'duck-new' ||
+        ops[0].eaten_at !== '2026-11-20T22:00:00+08:00') throw new Error('Edit target case ' + (index + 1) + ' failed: ' + stringifyJson(result));
+    console.log('PASS edit target case ' + (index + 1));
+  });
+  console.log('PASS: the food being edited wins over an older namesake. No personal records changed.');
+}
+
 function verifyMealEditStorage() {
   var config = getConfig();
   var headers = getSheetByName('ReportRefresh', config).getRange(1, 1, 1, SHEET_SCHEMAS.ReportRefresh.length).getValues()[0];
@@ -155,18 +191,26 @@ function verifyMealEditStorage() {
 }
 
 function simpleMealTimeEdit(text, userId, config) {
-  // Narrow shortcut: no food names, dates, report answers or nutrition edits are swallowed here.
-  var match = /^(?:(?:這份|這個|這筆)(?:是|的時間)?|時間)?\s*(?:改成?|改為|是)?\s*(早上|上午|中午|下午|晚上|晚間|凌晨)\s*(\d{1,2})\s*[點时時:：](?:(半)|(\d{1,2})(?:分)?)?\s*(?:的|吃的)?[。！!\s]*$/.exec(text);
+  // Narrow shortcut: no food names, report answers or nutrition edits are swallowed here.
+  var match = /^(?:(?:這份|這個|這筆)(?:是|的時間)?|時間)?\s*(?:改成?|改為|改到|是)?\s*(今天|今日|昨天|昨日|前天)?\s*的?\s*(早上|上午|中午|下午|晚上|晚間|凌晨)\s*(\d{1,2})\s*[點时時:：](?:(半)|(\d{1,2})(?:分)?)?\s*(?:的|吃的)?[。！!\s]*$/.exec(text);
   if (!match) return null;
   var state = currentMealFocus(getConversationState(userId, config), userId, config);
   var food = state.focusFoodId ? ownedRecord('MealLogs', state.focusFoodId, userId, config) : null;
   if (!food) return null;
-  var hour = Number(match[2]), minute = match[3] ? 30 : Number(match[4] || 0);
+  // Without 修正這筆, "the latest food" is only unambiguous when it is alone in its meal;
+  // otherwise let the intent parser decide (it may mean the whole meal).
+  if (!state.editFoodTarget && getActiveMealLogsByDate(userId, normalizeSheetDate(food.date, config), config).filter(function (row) {
+    return mealGroupKey(row) === mealGroupKey(food);
+  }).length > 1) return null;
+  var hour = Number(match[3]), minute = match[4] ? 30 : Number(match[5] || 0);
   if (hour > 12 || hour < 1 || minute > 59) return null;
-  if (/下午|晚上|晚間/.test(match[1]) && hour < 12) hour += 12;
-  if (/早上|上午|凌晨/.test(match[1]) && hour === 12) hour = 0;
-  if (match[1] === '中午' && hour < 11) hour += 12;
-  var date = food.eaten_at ? eventTimestampIso(Date.parse(food.eaten_at), config).slice(0, 10) : normalizeSheetDate(food.date, config);
+  if (/下午|晚上|晚間/.test(match[2]) && hour < 12) hour += 12;
+  if (/早上|上午|凌晨/.test(match[2]) && hour === 12) hour = 0;
+  if (match[2] === '中午' && hour < 11) hour += 12;
+  // 昨天/前天 are calendar days (like the intent parser); without one, keep the food's own day.
+  var offsets = { '今天': 0, '今日': 0, '昨天': -1, '昨日': -1, '前天': -2 };
+  var date = match[1] ? addDaysToDateString(calendarDate(config), offsets[match[1]], config) :
+    food.eaten_at ? eventTimestampIso(Date.parse(food.eaten_at), config).slice(0, 10) : normalizeSheetDate(food.date, config);
   var time = date + 'T' + ('0' + hour).slice(-2) + ':' + ('0' + minute).slice(-2) + ':00+08:00';
   return { intent: 'correct_food', target_id: food.id, eaten_at: time };
 }

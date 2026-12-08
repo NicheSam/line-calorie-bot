@@ -165,6 +165,7 @@ function getSpreadsheet(config) {
 }
 
 function getSheetByName(sheetName, config) {
+  checkEventLock(sheetName);
   var spreadsheet = getSpreadsheet(config);
   var sheet = spreadsheet.getSheetByName(sheetName);
 
@@ -226,8 +227,8 @@ function appendSystemEvent(record, config) {
 
 function appendApiUsage(record, config) {
   // Actual provider attempts are logged centrally; ignore legacy feature counters.
-  if (!record.attempt_id) return;
-  appendRowObject('ApiUsage', {
+  if (!record.attempt_id) return null;
+  var row = {
     timestamp: record.timestamp || nowIso(config),
     model: record.model || '',
     task_type: record.task_type || '',
@@ -242,7 +243,9 @@ function appendApiUsage(record, config) {
     thinking_tokens: record.thinking_tokens || 0,
     reserved_cost_usd: record.reserved_cost_usd || 0,
     usage_origin: record.usage_origin || '', http_status: record.http_status || ''
-  }, config);
+  };
+  appendRowObject('ApiUsage', row, config);
+  return row; // Callers update this object instead of re-reading the whole sheet.
 }
 
 function appendMemoryIndex(record, config) {
@@ -290,9 +293,15 @@ function appendUndoAction(record, config) {
   }, config);
 }
 
+// Per-event counters of whole-sheet reads (readSheetRows only; range reads and
+// key-column scans are not counted). Reported in the dialogue-latency log line.
+var SHEET_READ_STATS = { count: 0, ms: 0 };
+
 function readSheetRows(sheetName, config) {
   var sheet = getSheetByName(sheetName, config);
+  var readStarted = Date.now();
   var values = sheet.getDataRange().getValues();
+  SHEET_READ_STATS.count += 1; SHEET_READ_STATS.ms += Date.now() - readStarted;
 
   if (values.length <= 1) {
     return [];

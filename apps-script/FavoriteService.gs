@@ -69,22 +69,90 @@ function favoriteRecordCard(favorite, userId, config, tickets) {
   ]);
 }
 
-function favoriteListMessage(userId, config, page, search) {
-  var rows = activeFavorites(userId, config), query = String(search || '').trim().slice(0, 60).toLowerCase();
+// Returns the messages to reply with. Up to FAVORITE_CARD_COUNT favorites are
+// shown as full record cards; more than that, every favorite is listed with its
+// own 記錄 1 份 / 調整後記錄 / 管理 buttons, FAVORITE_LIST_SIZE per bubble.
+var FAVORITE_CARD_COUNT = 5, FAVORITE_LIST_SIZE = 8;
+// The whole reply is stored in one ProcessedEvents cell (Sheets: 50,000 chars),
+// so the list stops below that and offers a "continue" button for the rest.
+// Carousels are also capped by bytes because LINE's exact Flex size limit
+// could not be confirmed.
+var FAVORITE_REPLY_MAX_CHARS = 40000, FAVORITE_CAROUSEL_MAX_BYTES = 40000, FAVORITE_CAROUSEL_MAX_BUBBLES = 12, FAVORITE_MAX_MESSAGES = 5;
+
+function favoriteListMessage(userId, config, start, search) {
+  var rows = activeFavorites(userId, config), query = String(search || '').trim().slice(0, 60).toLowerCase(), tickets = [];
   if (query) rows = rows.filter(function (row) { return (row.name + ' ' + row.shop).toLowerCase().indexOf(query) >= 0; });
-  page = Math.max(0, Number(page) || 0);
-  var entries = rows.slice(page * 5, page * 5 + 5), tickets = [];
-  var message = entries.length ? { type: 'flex', altText: '常用餐點：' + entries.map(function (row) { return row.name; }).join('、'),
-    contents: { type: 'carousel', contents: entries.map(function (row) { return favoriteRecordCard(row, userId, config, tickets).contents; }) } } :
-    { type: 'text', text: query ? '找不到符合的常用餐點。可換個名稱或店家搜尋。' : '還沒有常用餐點。從餐點卡片按「設為常用」，或說「把上一筆設為常用」。' };
+  start = Math.max(0, Math.floor(Number(start) || 0));
+  if (start >= rows.length) start = 0;
+  var messages;
+  if (!rows.length) {
+    messages = [{ type: 'text', text: query ? '找不到符合的常用餐點。可換個名稱或店家搜尋。' : '還沒有常用餐點。從餐點卡片按「設為常用」，或說「把上一筆設為常用」。' }];
+  } else if (rows.length <= FAVORITE_CARD_COUNT) {
+    messages = [{ type: 'flex', altText: '常用餐點：' + rows.map(function (row) { return row.name; }).join('、'),
+      contents: { type: 'carousel', contents: rows.map(function (row) { return favoriteRecordCard(row, userId, config, tickets).contents; }) } }];
+  } else messages = favoriteFullListMessages(rows, start, query, userId, config, tickets, createUuid().slice(0, 8));
   var items = [quickPostback('搜尋餐點', 'favsearch', '')];
-  if ((page + 1) * 5 < rows.length) {
-    var nextPage = newFavoriteTicket(userId, 'page', { page: page + 1, query: query }, config, tickets);
-    items.push(quickPostback('更多餐點', 'favpage', nextPage.id));
-  }
-  if (page || query) items.push(quickPostback('回到常用清單', 'favlist', '', 0));
+  if (query || start) items.push(quickPostback('回到常用清單', 'favlist', '', 0));
   items.push(quickPostback('停用的餐點', 'favarchived', ''));
-  message.quickReply = { items: items }; appendFavoriteTickets(tickets, config); return message;
+  messages[messages.length - 1].quickReply = { items: items };
+  appendFavoriteTickets(tickets, config); return messages;
+}
+
+function favoriteFullListMessages(rows, start, query, userId, config, tickets, listToken) {
+  var carousels = [], current = null, currentBytes = 0, totalChars = 1000; // 1000: message envelopes, quick reply, continue button
+  var next = start;
+  while (next < rows.length) {
+    var bubble = favoriteListBubble(rows, next, start, query, listToken), json = stringifyJson(bubble), bytes = utf8Length(json);
+    var newCarousel = !current || current.length >= FAVORITE_CAROUSEL_MAX_BUBBLES || currentBytes + bytes > FAVORITE_CAROUSEL_MAX_BYTES - 1000; // 1000: carousel wrapper and continue button
+    if (totalChars + json.length > FAVORITE_REPLY_MAX_CHARS || (newCarousel && carousels.length >= FAVORITE_MAX_MESSAGES)) break;
+    if (newCarousel) { current = []; currentBytes = 0; carousels.push(current); }
+    current.push(bubble); currentBytes += bytes; totalChars += json.length;
+    next += FAVORITE_LIST_SIZE;
+  }
+  if (next < rows.length) {
+    var ticket = newFavoriteTicket(userId, 'page', { start: next, query: query }, config, tickets);
+    current[current.length - 1].footer = { type: 'box', layout: 'vertical', contents: [favoriteButton('接著看第 ' + (next + 1) + ' 個起', 'favpage', ticket.id)] };
+  }
+  return carousels.map(function (contents, index) {
+    return { type: 'flex', altText: '常用餐點清單（共 ' + rows.length + ' 個）' + (carousels.length > 1 ? ' ' + (index + 1) + '/' + carousels.length : ''),
+      contents: { type: 'carousel', contents: contents } };
+  });
+}
+
+// Compact JSON on purpose: every entry counts toward the 50,000-char reply cell.
+// Buttons carry no ticket: favquick/favadjustq create one when tapped, so
+// opening the list writes nothing. listToken makes each 記錄 1 份 single-use.
+function favoriteListBubble(rows, from, listStart, query, listToken) {
+  var entries = rows.slice(from, from + FAVORITE_LIST_SIZE);
+  var button = function (label, displayText, data) {
+    return { type: 'button', height: 'sm', style: 'secondary', action: { type: 'postback', label: label, displayText: displayText, data: data } };
+  };
+  var lines = entries.map(function (row) {
+    var kcal = favoriteKcal(row), name = truncateText(row.name, 20), id = encodeURIComponent(row.id), version = Number(row.version || 0);
+    return { type: 'box', layout: 'vertical', spacing: 'sm', paddingTop: '8px', paddingBottom: '8px', contents: [
+      { type: 'box', layout: 'horizontal', contents: [
+        { type: 'text', text: name + (row.shop ? '｜' + truncateText(row.shop, 10) : ''), size: 'sm', weight: 'bold', color: '#2E5E2C', flex: 1 },
+        { type: 'text', text: kcal === null ? '-' : kcal + ' kcal', size: 'xs', color: '#888888', align: 'end', gravity: 'center', flex: 0 }] },
+      { type: 'box', layout: 'horizontal', spacing: 'sm', contents: [
+        button('記錄 1 份', '記錄 1 份：' + name, 'v2|favquick|' + listToken + '.' + id + '|' + version),
+        button('調整後記錄', '調整後記錄：' + name, 'v2|favadjustq|' + id + '|' + version),
+        button('管理', '管理：' + name, 'v2|favmanage|' + id + '|' + version)] }] };
+  });
+  var body = from === listStart && rows.length - listStart > FAVORITE_LIST_SIZE ? [flexText('左右滑看其他餐點', '#888888', 'xs', 'regular', true)] : [];
+  return { type: 'bubble', size: 'mega',
+    header: { type: 'box', layout: 'vertical', backgroundColor: '#4C8C4A', paddingAll: '18px', contents: [
+      flexText(query ? '搜尋：' + query : '常用餐點', '#FFFFFF', 'xl', 'bold', true),
+      flexText('第 ' + (from + 1) + '–' + (from + entries.length) + ' 個，共 ' + rows.length + ' 個', '#E3F0E2', 'xs', 'regular', true)] },
+    body: { type: 'box', layout: 'vertical', contents: body.concat(lines) } };
+}
+
+function favoriteKcal(favorite) {
+  try { return Math.round(JSON.parse(favorite.items_json).reduce(function (sum, item) { return sum + toNumber(item.calories, 0); }, 0)); }
+  catch (error) { return null; }
+}
+
+function utf8Length(text) {
+  return encodeURIComponent(String(text)).replace(/%[0-9A-F]{2}/g, 'x').length;
 }
 
 function startFavoriteSave(food, wholeMeal, name, userId, config) {
@@ -103,6 +171,11 @@ function favoriteSavePreview(ticket, config) {
     return row.id !== data.edit_id && row.name.trim().toLowerCase() === data.name.trim().toLowerCase() && String(row.shop || '').trim().toLowerCase() === String(data.shop || '').trim().toLowerCase();
   })[0];
   var buttons = [favoriteButton('確認儲存', 'favcommit', ticket.id), favoriteButton('修改名稱／店家／份量', 'favrename', ticket.id)];
+  if (duplicate && data.edit_id) {
+    // Editing A into B's name+shop: saving always targets A, so "update the existing one" cannot work.
+    return favoriteCard('已有同名餐點', [data.name, data.shop || '未指定店家', '這個名稱與店家已是另一個常用餐點，修改中的餐點不能改成相同名稱。'],
+      [favoriteButton('改用其他名稱', 'favrename', ticket.id)]);
+  }
   if (duplicate) {
     data.duplicate_id = duplicate.id; data.duplicate_version = duplicate.version; ticket.payload_json = stringifyJson(data); writeRecord('FavoriteTickets', ticket, config);
     buttons = [favoriteButton('更新原本的常用餐點', 'favreplace', ticket.id), favoriteButton('另存不同名稱', 'favrename', ticket.id)];
@@ -120,7 +193,7 @@ function commitFavoriteSave(ticket, replace, config) {
   var id = data.edit_id || (replace ? data.duplicate_id : ''), before = id ? ownedRecord('FavoriteMeals', id, userId, config) : null;
   if (id && (!before || Number(before.version) !== Number(data.edit_id ? data.edit_version : data.duplicate_version))) throw new Error('常用設定已變更，請重新開啟管理。');
   var duplicate = activeFavorites(userId, config).some(function (row) { return row.id !== id && row.name.trim().toLowerCase() === data.name.trim().toLowerCase() && String(row.shop || '').trim().toLowerCase() === String(data.shop || '').trim().toLowerCase(); });
-  if (duplicate) throw new Error('已有同名餐點，請選擇更新原本或另存不同名稱。');
+  if (duplicate) throw new Error(data.edit_id ? '已有同名同店的常用餐點，請改用其他名稱。' : '已有同名餐點，請選擇更新原本或另存不同名稱。');
   var fields = { id: id || createUuid(), user_id: userId, name: data.name, shop: data.shop, portion: data.portion, items_json: stringifyJson(data.items),
     status: 'active', created_at: before ? before.created_at : nowIso(config), updated_at: nowIso(config) };
   ticket.status = 'processing'; writeRecord('FavoriteTickets', ticket, config);
@@ -164,7 +237,12 @@ function recordFavoriteTicket(event, ticket, config) {
   // Consume before mutations. An interrupted operation cannot be repeated by another click.
   performanceMarks.prepare_ms = Date.now() - performanceStarted;
   var commitStarted = Date.now();
-  ticket.status = 'processing'; writeRecord('FavoriteTickets', ticket, config);
+  // Check and claim in one step under the write lock, so two executions that both
+  // read the ticket as unused cannot both record it.
+  withRecordWriteLock(function () {
+    if (!ownedRecord('FavoriteTickets', ticket.id, userId, config)) throw new Error('這張操作卡已使用或過期，請重新開啟常用餐點；若剛剛已記錄，請勿重複新增。');
+    ticket.status = 'processing'; writeRecord('FavoriteTickets', ticket, config);
+  });
   commitRecordChanges(userId, changes, '記錄常用餐點：' + favorite.name, config);
   performanceMarks.commit_ms = Date.now() - commitStarted;
   data.record_ids = changes.map(function (change) { return change.after.id; });
@@ -190,7 +268,7 @@ function handleFavoriteText(event, config) {
   var text = String(event.message.text || '').trim(), userId = getEventUserId(event);
   if (matchesCompactCommand(text, ['常用', '常用餐點', '我的常用', '管理常用'])) {
     var reset = getConversationState(userId, config); if (reset.favoriteInput) { delete reset.favoriteInput; saveConversationState(userId, reset, config); }
-    replyMessagesToLine(event.replyToken, [favoriteListMessage(userId, config, 0)], config); return true;
+    replyMessagesToLine(event.replyToken, favoriteListMessage(userId, config, 0), config); return true;
   }
   if (isRecordMealCommand(text)) {
     replyMessagesToLine(event.replyToken, [{ type: 'text', text: '可直接傳食物照片，或從常用餐點快速記錄。', quickReply: { items: [quickPostback('常用餐點', 'favlist', '', 0)] } }], config); return true;
@@ -201,7 +279,7 @@ function handleFavoriteText(event, config) {
   try {
     if (input.mode === 'search') {
       delete state.favoriteInput; saveConversationState(userId, state, config);
-      replyMessagesToLine(event.replyToken, [favoriteListMessage(userId, config, 0, text)], config); return true;
+      replyMessagesToLine(event.replyToken, favoriteListMessage(userId, config, 0, text), config); return true;
     }
     var ticket = getFavoriteTicket(input.id, userId, config), data = JSON.parse(ticket.payload_json);
     if (input.mode === 'rename') {
@@ -231,13 +309,15 @@ function handleFavoritePostback(event, action, id, value, config) {
   var userId = getEventUserId(event);
   try {
     var state = getConversationState(userId, config); if (state.favoriteInput) { delete state.favoriteInput; saveConversationState(userId, state, config); }
-    if (action === 'favlist') { replyMessagesToLine(event.replyToken, [favoriteListMessage(userId, config, value, id)], config); return; }
+    if (action === 'favlist') { replyMessagesToLine(event.replyToken, favoriteListMessage(userId, config, value, id), config); return; }
     if (action === 'favpage') {
       var pageTicket = getFavoriteTicket(id, userId, config);
       if (pageTicket.kind !== 'page') throw new Error('無效分頁。');
       var pageData = JSON.parse(pageTicket.payload_json);
-      replyMessagesToLine(event.replyToken, [favoriteListMessage(userId, config, pageData.page, pageData.query)], config); return;
+      // Older tickets stored { page } for 5-card pages; they now open the list from the top.
+      replyMessagesToLine(event.replyToken, favoriteListMessage(userId, config, pageData.start || 0, pageData.query), config); return;
     }
+    if (action === 'favquick' || action === 'favadjustq') { handleFavoriteListButton(event, action, id, value, userId, config); return; }
     if (action === 'favsearch') { favoriteInput(userId, 'search', '', config); replyConversation(event, '請輸入餐點名稱或店家關鍵字；可回覆「取消」。', config); return; }
     if (action === 'favarchived') {
       var rows = readSheetRows('FavoriteMeals', config).filter(function (row) { return String(row.user_id) === String(userId) && row.status === 'inactive'; }).slice(-13);
@@ -262,12 +342,14 @@ function handleFavoritePostback(event, action, id, value, config) {
     }
     if (['favmanage', 'favedit', 'favcopy', 'favdisable', 'favrestore', 'favagain', 'favnutrition'].indexOf(action) >= 0) {
       var favorite = ownedRecord('FavoriteMeals', id, userId, config, action === 'favrestore');
-      if (!favorite || Number(favorite.version) !== Number(value)) throw new Error('設定已變更，請重新開啟常用清單。');
+      if (!favorite) throw new Error(action === 'favagain' || action === 'favmanage' ? '這個常用餐點已停用或刪除，請重新開啟常用清單。' : '設定已變更，請重新開啟常用清單。');
+      // favagain/favmanage only open a card with the latest data; the actions on that card check the version.
+      if (['favagain', 'favmanage'].indexOf(action) < 0 && Number(favorite.version) !== Number(value)) throw new Error('設定已變更，請重新開啟常用清單。');
       if (action === 'favagain') { replyMessagesToLine(event.replyToken, [favoriteRecordCard(favorite, userId, config)], config); return; }
       if (action === 'favmanage') {
         replyMessagesToLine(event.replyToken, [favoriteCard('管理：' + favorite.name, ['修改只影響未來記錄，已吃過的資料不會變。'], [
-          favoriteButton('修改名稱／店家／份量', 'favedit', id, value), favoriteButton('修改標準營養', 'favnutrition', id, value),
-          favoriteButton('另存新版本', 'favcopy', id, value), favoriteButton('停用', 'favdisable', id, value)])], config); return;
+          favoriteButton('修改名稱／店家／份量', 'favedit', id, favorite.version), favoriteButton('修改標準營養', 'favnutrition', id, favorite.version),
+          favoriteButton('另存新版本', 'favcopy', id, favorite.version), favoriteButton('停用', 'favdisable', id, favorite.version)])], config); return;
       }
       if (action === 'favdisable' || action === 'favrestore') {
         if (action === 'favrestore' && favorite.status !== 'inactive') throw new Error('這個餐點不是停用狀態。');
@@ -297,6 +379,33 @@ function handleFavoritePostback(event, action, id, value, config) {
     ticket.status = 'superseded'; writeRecord('FavoriteTickets', ticket, config);
     replyMessagesToLine(event.replyToken, [favoriteAdjustCard(newFavoriteTicket(userId, 'record', data, config), config)], config);
   } catch (error) { replyConversation(event, safePublicError(error) + '\n輸入「常用餐點」重新選擇。', config); }
+}
+
+// 記錄 1 份 / 調整後記錄 tapped in the full list. The list showed version
+// `value`; if the favorite changed since, show its latest card instead of
+// recording numbers the user has not seen.
+function handleFavoriteListButton(event, action, id, value, userId, config) {
+  var dot = action === 'favquick' ? id.indexOf('.') : -1, favoriteId = dot >= 0 ? id.slice(dot + 1) : id;
+  var favorite = ownedRecord('FavoriteMeals', favoriteId, userId, config);
+  if (!favorite || (action === 'favquick' && dot < 1)) throw new Error('這個常用餐點已停用或刪除，請重新開啟常用清單。');
+  // The ticket id comes from the list and favorite, so tapping the same button again finds it.
+  // Its state is checked first: an earlier tap's outcome matters more than a later edit.
+  var ticketId = action === 'favquick' ? 'quick:' + id.slice(0, dot) + ':' + favorite.id : '';
+  var ticket = ticketId ? ownedRecord('FavoriteTickets', ticketId, userId, config, true) : null;
+  // recordFavoriteTicket marks the ticket 'processing' before writing and 'used'
+  // after; anything but 'used' means the outcome is unconfirmed, so never claim success.
+  if (ticket && ticket.status === 'used') throw new Error('這個按鈕已記錄過「' + favorite.name + '」。要再記一份，請按記錄結果的「再記一份」，或重新開啟常用餐點。');
+  if (ticket && !isActiveStatus(ticket.status)) throw new Error('「' + favorite.name + '」上次按記錄時沒有完成，無法確認是否已寫入。請先輸入「今日」查看；沒有的話，重新開啟常用餐點再記。');
+  if (Number(favorite.version) !== Number(value)) {
+    replyMessagesToLine(event.replyToken, [{ type: 'text', text: '「' + favorite.name + '」內容已更新，請看過最新數字再記錄。' }, favoriteRecordCard(favorite, userId, config)], config); return;
+  }
+  var payload = { favorite_id: favorite.id, version: favorite.version, selection: favoriteSelection(favorite, 1, []) };
+  if (action === 'favadjustq') { replyMessagesToLine(event.replyToken, [favoriteAdjustCard(newFavoriteTicket(userId, 'record', payload, config), config)], config); return; }
+  if (!ticket) {
+    ticket = { id: ticketId, user_id: userId, kind: 'record', payload_json: stringifyJson(payload), status: 'active', expires_at: new Date(Date.now() + 86400000).toISOString() };
+    appendRowObject('FavoriteTickets', ticket, config);
+  }
+  recordFavoriteTicket(event, ticket, config);
 }
 
 function appendFavoriteTickets(tickets, config) {

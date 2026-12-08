@@ -77,8 +77,10 @@ function recentConversationData(userId, config, message) {
     if (food) selected.push(food);
   });
   var body = getRecentBodyMetrics(userId, 10, config);
+  var editing = state.editFoodTarget && state.editFoodTarget.expiresAt > Date.now() ? ownedRecord('MealLogs', state.editFoodTarget.id, userId, config) : null;
   return {
     today: today, calendar_today: calendarDate(config), day_boundary: '04:00 Asia/Taipei', state: state, profile: getUserProfile(userId, config) || {},
+    editing: editing ? { id: editing.id, name: editing.meal_name, date: normalizeSheetDate(editing.date, config) } : null,
     report_questions: recentReviewQuestions(userId, config, message),
     favorite_meals: activeFavorites(userId, config).slice(0, 40).map(function (row) { return { id: row.id, name: row.name, shop: row.shop, portion: row.portion, items: JSON.parse(row.items_json).map(function (item) { return item.name; }) }; }),
     image_reference: imageReferenceData(userId, config),
@@ -143,7 +145,8 @@ function understandConversation(text, userId, config, suppliedData) {
     'review_answer 只擷取使用者明說的 eaten_at、place、activity、context_note，沒有說的省略。eaten_at 是實際進食的日曆日期時間，格式 YYYY-MM-DDTHH:mm:ss+08:00；不能把上傳時間直接當進食時間。昨天依 calendar_today 解讀；跨午夜或日期不明時先問，不猜。',
     'place/activity/context_note 使用最後訊息的原文片段，不根據食物推測地點、加班或運動。不將本次情境套用其他日子。多筆問題若只回答其中一筆，先 clarify 指明食品，不把回答套用全部。',
     '食品與餐次不同；分張上傳可屬同餐。只改日期或餐次可用 move_food；correct_food 也支援 date/eaten_at 與營養一起修改。只改時間保留原餐次。group_id 只在指定換餐次時填。',
-    '目標優先序：本句明確食品名稱/ID > 目前有效 state.focusFoodIds/focusFoodId > 最新 uploaded_at 食品。這份/這個/時間改 是針對目前餐點，絕不能因旧日報問題而切換到過去多筆食品。最新照片或卡片會更新焦點；歷史對話只是輔助。',
+    'editing 是使用者按「修正這筆」選定、正在修改的食品。訊息沒有點名其他食品時，修改一律針對 editing.id，不要問是哪一筆；與 editing 同名的其他紀錄不算點名。訊息點名其他食品時照點名處理。',
+    '目標優先序：本句明確食品名稱/ID > editing > 目前有效 state.focusFoodIds/focusFoodId > 最新 uploaded_at 食品。這份/這個/時間改 是針對目前餐點，絕不能因旧日報問題而切換到過去多筆食品。最新照片或卡片會更新焦點；歷史對話只是輔助。',
     '時間改晚上7點、這份中午12點：用 correct_food + eaten_at，承接目標的實際日曆日期（有 eaten_at 用其日期，否則用目標 date）；不省略時間，不新建餐點。凌晨04:00前的飲食日由程式計算。只有日期時不填 eaten_at。',
     '日報問題只有明確說回答日報或明確回答問題的情境才能用 review_answer。一般這份幾點吃、改熱量是 correct_food，不可套用日報所有食物。',
     '這個是X重新評估：同一個 correct_food 同時填新 name 及按新描述估算的四項營養，confidence=high 表示操作目標明確；不要追問改名還是估算。單純改名不改營養。重新評估短答要合併 clarification.request 裡的新名稱。',
@@ -395,10 +398,18 @@ function buildBatchChanges(action, userId, config) {
       var key = change.table + ':' + (change.after.id || change.after.user_id);
       if (seen[key]) throw new Error('同一筆紀錄有重複修改，請合併成一項要求。');
       seen[key] = true;
-      if (change.table === 'MealLogs' && !operation.group_id && change.before && change.after.meal_group_id !== change.before.meal_group_id) {
+      // Keyed on the time the user gave, not on whether it changed: foods that already share
+      // that time in different meals would otherwise each join the other's meal (a swap).
+      var newTime = change.table === 'MealLogs' && change.before && operation.eaten_at && change.after.eaten_at && !operation.group_id && !operation.label;
+      if (newTime) {
+        // Same eaten_at = same meal, whether or not the day changed (one batch or one by one).
+        var timeKey = 'at:' + change.after.eaten_at;
+        movedGroups[timeKey] = movedGroups[timeKey] || { id: change.after.meal_group_id, label: change.after.meal_label };
+        change.after.meal_group_id = movedGroups[timeKey].id; change.after.meal_label = movedGroups[timeKey].label;
+      } else if (change.table === 'MealLogs' && !operation.group_id && change.before && change.after.meal_group_id !== change.before.meal_group_id) {
         var groupKey = mealGroupKey(change.before) + ':' + change.after.date + ':' + change.after.meal_label;
-        movedGroups[groupKey] = movedGroups[groupKey] || change.after.meal_group_id;
-        change.after.meal_group_id = movedGroups[groupKey];
+        movedGroups[groupKey] = movedGroups[groupKey] || { id: change.after.meal_group_id, label: change.after.meal_label };
+        change.after.meal_group_id = movedGroups[groupKey].id;
       }
       changes.push(change);
     });
@@ -416,10 +427,12 @@ function describeChanges(changes) {
     var name = row.meal_name || '身體數據';
     if (!isActiveStatus(row.status)) return (row.status === 'merged' ? '合併，不再重複計入：' : '刪除：') + name + '（' + normalizeSheetDate(row.date, { timezone: 'Asia/Taipei' }) + '）';
     if (change.table === 'BodyMetrics') return (before ? '修正' : '新增') + '身體數據：' + formatBodyMetricLines(row).join('、');
+    var nutritionUnchanged = before && Math.round(getEffectiveMealCalories(before)) === Math.round(getEffectiveMealCalories(row)) &&
+      ['protein_g', 'carbs_g', 'fat_g'].every(function (key) { return Number(before[key]) === Number(row[key]); });
     return (before ? '更新' : '新增') + '：' + name + '\n' + normalizeSheetDate(row.date, { timezone: 'Asia/Taipei' }) + ' ' + (row.meal_label || '用餐') +
       (row.eaten_at ? '\n實際進食：' + String(row.eaten_at).replace('T', ' ').replace(':00+08:00', '') : '') +
-      '\n' + (before ? Math.round(getEffectiveMealCalories(before)) + ' → ' : '') + Math.round(getEffectiveMealCalories(row)) +
-      ' kcal｜P ' + row.protein_g + '｜C ' + row.carbs_g + '｜F ' + row.fat_g;
+      (nutritionUnchanged ? '' : '\n' + (before ? Math.round(getEffectiveMealCalories(before)) + ' → ' : '') + Math.round(getEffectiveMealCalories(row)) +
+      ' kcal｜P ' + row.protein_g + '｜C ' + row.carbs_g + '｜F ' + row.fat_g);
   }).join('\n');
 }
 
@@ -686,6 +699,36 @@ function guardMealConversationAction(action, text, state, userId, config) {
   var selected = state.editFoodTarget;
   if (!selected || ['correct_food','move_food','delete_food'].indexOf(action.intent) < 0) return;
   if (selected.expiresAt <= Date.now()) throw new Error('\u7de8\u8f2f\u5df2\u903e\u6642\uff0c\u8acb\u518d\u6309\u300c\u4fee\u6b63\u9019\u7b46\u300d\u3002');
-  if (action.target_id && action.target_id !== selected.id || action.target_ids && action.target_ids.some(function(id){return id !== selected.id;})) throw new Error('\u9019\u6b21\u6307\u5b9a\u7684\u9910\u9ede\u8207\u76ee\u524d\u7de8\u8f2f\u4e0d\u540c\uff0c\u8acb\u5148\u6309\u76ee\u6a19\u9910\u9ede\u7684\u300c\u4fee\u6b63\u9019\u7b46\u300d\uff0c\u6216\u8f38\u5165\u300c\u53d6\u6d88\u300d\u5f8c\u91cd\u65b0\u6307\u5b9a\u3002');
-  action.target_id = selected.id; action.expected_version = selected.version;
+  var targets = action.target_ids && action.target_ids.length ? action.target_ids : action.target_id ? [action.target_id] : [];
+  var others = targets.filter(function (id) { return id !== selected.id; });
+  if (others.length) {
+    var lockedFood = ownedRecord('MealLogs', selected.id, userId, config);
+    var otherFoods = others.map(function (id) { return ownedRecord('MealLogs', id, userId, config); });
+    // An older record with the same name as the food being edited: the user means the selected one.
+    if (targets.length === 1 && lockedFood && otherFoods[0] && otherFoods[0].meal_name === lockedFood.meal_name) {
+      action.target_id = selected.id; action.target_ids = []; action.expected_version = selected.version; return;
+    }
+    // Every other food is named in the message: an explicit request, not a mistaken target.
+    // The selected food and the AI's targets can be older than the 14-day list; their names count too.
+    var knownNames = recentFoodNames(userId, config).concat([lockedFood].concat(otherFoods).filter(Boolean).map(function (food) { return String(food.meal_name || ''); }));
+    if (otherFoods.every(function (food) { return food && food.meal_name && messageNamesFood(text, food.meal_name, knownNames); })) return;
+    throw new Error('\u9019\u6b21\u6307\u5b9a\u7684\u9910\u9ede\u8207\u76ee\u524d\u7de8\u8f2f\u4e0d\u540c\uff0c\u8acb\u5148\u6309\u76ee\u6a19\u9910\u9ede\u7684\u300c\u4fee\u6b63\u9019\u7b46\u300d\uff0c\u6216\u8f38\u5165\u300c\u53d6\u6d88\u300d\u5f8c\u91cd\u65b0\u6307\u5b9a\u3002');
+  }
+  action.target_id = selected.id; action.target_ids = []; action.expected_version = selected.version;
+}
+
+// Issue 3: "雞翅" inside "炸雞翅" does not name the food 雞翅 when 炸雞翅 is also a
+// recent food. Occurrences that belong to a longer known name are removed first.
+function messageNamesFood(text, name, knownNames) {
+  var rest = String(text);
+  knownNames.filter(function (other) { return other !== name && other.length > name.length && other.indexOf(name) >= 0; })
+    .sort(function (a, b) { return b.length - a.length; })
+    .forEach(function (other) { rest = rest.split(other).join('\u0000'); });
+  return rest.indexOf(name) >= 0;
+}
+
+function recentFoodNames(userId, config) {
+  var today = todayDate(config);
+  return getActiveMealLogsByDateRange(userId, addDaysToDateString(today, -13, config), today, config)
+    .map(function (row) { return String(row.meal_name || ''); }).filter(Boolean);
 }

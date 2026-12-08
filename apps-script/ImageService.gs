@@ -119,6 +119,9 @@ function handleUnifiedImage(event, config) {
   }
   commitRecordChanges(userId, changes, parsed.type === 'body_metric' ? '記錄身體數據' : target ? '以標示更新食品' : '記錄食物', config);
   row = changes[0].after;
+  // Re-read: a fixed operation (常用餐點, 今日…) skips the queue and may have
+  // changed the state while this photo was being read.
+  state = getConversationState(userId, config);
   delete state.bodyEditTarget;
   if (parsed.type === 'body_metric') {
     state.focusBodyId = row.id;

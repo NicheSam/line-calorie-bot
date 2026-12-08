@@ -19,27 +19,31 @@ function callMeteredGemini(input, config) {
   var month = calendarDate(config).slice(0, 7);
   var attempts = Math.min(2, Math.max(1, input.maxAttempts || 2));
   for (var attempt = 1; attempt <= attempts; attempt += 1) {
-    var used = readSheetRows('ApiUsage', config).filter(function (row) { return normalizeSheetDate(row.timestamp, config).slice(0, 7) === month; })
-      .reduce(function (sum, row) { return sum + Math.max(toNumber(row.estimated_cost_usd, 0), toNumber(row.reserved_cost_usd, 0)); }, 0);
+    var used = monthlyAiSpend(month, config);
     // A conservative reservation also covers requests whose usage response is lost.
     var reservation = Math.max(0.01, (String(input.prompt).length * prices.input + payload.generationConfig.maxOutputTokens * prices.output + (input.blob ? 20000 * prices.input : 0)) / 1000000);
     if (used + reservation > config.monthlyAiBudgetUsd) throw new Error('本月 AI 預算已達上限；今日查詢、刪除與復原仍可使用。');
     var id = createUuid();
-    appendApiUsage({ attempt_id: id, timestamp: nowIso(config), model: model, task_type: task,
+    var row = appendApiUsage({ attempt_id: id, timestamp: nowIso(config), model: model, task_type: task,
       line_message_id: ACTIVE_EVENT ? ACTIVE_EVENT.id : '', reserved_cost_usd: reservation, success: false, error: 'in_flight',
       usage_origin: config.validationRun ? 'test' : ACTIVE_EVENT ? 'line' : /memory|weekly/.test(task) ? 'report' : 'manual' }, config);
     var start = Date.now(), response, status = 0, parsed, failure = '';
+    var fetched = withoutEventLock(function () {
+      try {
+        return { response: UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
+          method: 'post', contentType: 'application/json', headers: { 'x-goog-api-key': config.geminiApiKey },
+          payload: stringifyJson(payload), muteHttpExceptions: true
+        }) };
+      } catch (error) { return { error: error }; }
+    });
     try {
-      response = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
-        method: 'post', contentType: 'application/json', headers: { 'x-goog-api-key': config.geminiApiKey },
-        payload: stringifyJson(payload), muteHttpExceptions: true
-      });
+      if (fetched.error) throw fetched.error;
+      response = fetched.response;
       status = response.getResponseCode();
       if (status >= 200 && status < 300) parsed = JSON.parse(response.getContentText());
       else failure = 'Gemini HTTP ' + status;
     } catch (error) { failure = 'Gemini transport or JSON failure'; }
     var usage = parsed && parsed.usageMetadata || {};
-    var row = readSheetRows('ApiUsage', config).filter(function (item) { return item.attempt_id === id; })[0];
     row.duration_ms = Date.now() - start;
     row.input_tokens = usage.promptTokenCount || 0;
     row.output_tokens = usage.candidatesTokenCount || 0;
@@ -49,10 +53,43 @@ function callMeteredGemini(input, config) {
     row.reserved_cost_usd = parsed && parsed.usageMetadata || [400, 401, 403, 404, 422].indexOf(status) >= 0 ? 0 : reservation;
     row.success = parsed ? 'TRUE' : 'FALSE'; row.error = failure;
     writeRecord('ApiUsage', row, config);
+    // The lock was not regained: stop here (no retry); the queue retries the event.
+    if (EVENT_LOCK_LOST) throw new Error(EVENT_LOCK_LOST_MESSAGE);
     if (parsed) return parsed;
     if (attempt < attempts && isRetryableGeminiStatus(status)) Utilities.sleep(geminiRetryDelayMs(attempt));
     else throw new Error('AI 暫時無法完成這次請求，請稍後再試。');
   }
+}
+
+// This month's spend = sum of max(actual, reserved) cost, as before. Rows are
+// appended in time order, so only rows from this month's first row are read;
+// that row number is cached and re-checked (falls back to a full scan if rows
+// above it were deleted or the month changed).
+function monthlyAiSpend(month, config) {
+  var sheet = getSheetByName('ApiUsage', config), lastRow = sheet.getLastRow();
+  if (lastRow < 2) return 0;
+  var headers = SHEET_SCHEMAS.ApiUsage, width = headers.length;
+  var ts = headers.indexOf('timestamp'), est = headers.indexOf('estimated_cost_usd'), res = headers.indexOf('reserved_cost_usd');
+  var monthOf = function (values) { return normalizeSheetDate(values[ts], config).slice(0, 7); };
+  var props = PropertiesService.getScriptProperties(), cached;
+  try { cached = JSON.parse(props.getProperty('API_USAGE_MONTH_START') || '{}'); } catch (error) { cached = {}; }
+  var from = 2, values;
+  if (cached.month === month && cached.row > 2 && cached.row <= lastRow) {
+    values = sheet.getRange(cached.row - 1, 1, lastRow - cached.row + 2, width).getValues();
+    if (monthOf(values[0]) !== month && monthOf(values[1]) === month) from = cached.row - 1;
+    else values = null;
+  }
+  if (!values) values = sheet.getRange(2, 1, lastRow - 1, width).getValues();
+  var sum = 0, firstRow = 0;
+  values.forEach(function (row, index) {
+    if (monthOf(row) !== month) return;
+    if (!firstRow) firstRow = from + index;
+    sum += Math.max(toNumber(row[est], 0), toNumber(row[res], 0));
+  });
+  if (firstRow && (cached.month !== month || cached.row !== firstRow)) {
+    props.setProperty('API_USAGE_MONTH_START', stringifyJson({ month: month, row: firstRow }));
+  }
+  return sum;
 }
 
 function callJsonTask(task, prompt, config, blob, schema) {

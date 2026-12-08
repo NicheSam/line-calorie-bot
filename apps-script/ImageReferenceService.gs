@@ -18,7 +18,8 @@ function handleImageReference(event, parsed, state, config) {
   var payload = { parsed: parsed, date: state.nextMeal ? state.nextMeal.date : eventDate(event.timestamp, config),
     target_id: target ? target.id : null, target_version: target ? target.version : null, message_id: event.message.id };
   writeRecord('ImageReferences', { id: id, user_id: userId, payload_json: stringifyJson(payload), status: 'active', expires_at: new Date(Date.now() + 24 * 3600000).toISOString() }, config);
-  state.imageReferenceId = id; saveConversationState(userId, state, config);
+  // Save into the latest state: a fixed operation may have changed it while the image was read.
+  var latest = getConversationState(userId, config); latest.imageReferenceId = id; saveConversationState(userId, latest, config);
   var description = '已讀取「' + (parsed.name || '營養資訊') + '」\n' + truncateText(parsed.reference_text || '', 1400);
   if (parsed.ranges) description += '\n估算範圍：' + truncateText(parsed.ranges, 500);
   if (parsed.total) description += '\n' + [['calories_kcal', '熱量'], ['protein_g', '蛋白質'], ['carbs_g', '碳水'], ['fat_g', '脂肪']].map(function (field) { return field[1] + ': ' + (hasSheetValue(parsed.total[field[0]]) ? parsed.total[field[0]] : '未知'); }).join(' · ');
